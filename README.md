@@ -59,6 +59,7 @@ Output: `recommended_action` + `confidence` + `reason` → operator act → `out
 
 ## Liên kết
 
+- **Edge:** kết quả WQ/AI local đẩy vào [CrabSenseKiosk](https://github.com/CrabSense/CrabSenseKiosk) để đóng gói HDF5 + sync BE
 - Video capture mobile: [CrabSenseApp](https://github.com/CrabSense/CrabSenseApp)
 - API / DB: [CrabSenseBE](https://github.com/CrabSense/CrabSenseBE)
 - IoT data: [CrabSenseIot](https://github.com/CrabSense/CrabSenseIot)
