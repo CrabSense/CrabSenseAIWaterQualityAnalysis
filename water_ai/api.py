@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import os
+import logging
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -9,8 +10,15 @@ from .schemas import CalibrationRequest, AnalyzeRequest, BatchRequest
 from .calibration import fit, analyze, VERSION
 from .vision import AnalysisError
 from .catalog import catalog
+from .schemas import InspectRequest, ControlRequest, ReplicateRequest, AmmoniaRequest
+from .quality import inspect, check, replicates
+from .ammonia import convert
+from .metrics import metrics
+from .geometry import inspect_anchor
+from time import monotonic
 
 app=FastAPI(title="CrabSense Water AI",version="1.0.0")
+LOG=logging.getLogger("water_ai")
 MAX_BODY=40*1024*1024
 _slots=asyncio.Semaphore(2)
 def keys():
@@ -24,13 +32,32 @@ def authorize(request):
     if not hmac.compare_digest(request.headers.get("x-ai-key","").encode(),api.encode()):
         raise HTTPException(401,"Invalid service credential")
     return secret
+@app.middleware("http")
+async def observe(request,call_next):
+    # Known routes only to keep metrics cardinality bounded.
+    known={"/health","/ready","/v1/assays","/v1/calibrations/fit","/v1/analyze","/v1/batches/analyze",
+           "/v1/images/inspect","/v1/calibrations/validate","/v1/analyze/replicates","/v1/ammonia/convert","/v1/models"}
+    route=request.url.path if request.url.path in known else "other"
+    start=monotonic()
+    try:
+        response=await call_next(request)
+        metrics.record(route,str(response.status_code),monotonic()-start)
+        return response
+    except Exception:
+        metrics.record(route,"500",monotonic()-start)
+        raise
+
 async def body(request,cls):
     # Bound streamed bytes, not just untrusted Content-Length.
     parts=[];size=0
-    async for chunk in request.stream():
-        size+=len(chunk)
-        if size>MAX_BODY:raise HTTPException(413,"Request too large")
-        parts.append(chunk)
+    try:
+        async with asyncio.timeout(30):
+            async for chunk in request.stream():
+                size+=len(chunk)
+                if size>MAX_BODY:raise HTTPException(413,"Request too large")
+                parts.append(chunk)
+    except TimeoutError:
+        raise HTTPException(408,"Request body timed out")
     try:return cls.model_validate_json(b"".join(parts))
     except ValidationError as e:
         raise HTTPException(422,[{"loc":x["loc"],"type":x["type"],"msg":x["msg"]} for x in e.errors(include_input=False,include_context=False)])
@@ -64,6 +91,51 @@ async def batch(request:Request):
         async def one(sample):
             try:return await run_in_threadpool(analyze,sample,key)
             except AnalysisError as e:return {"analyte":sample.analyte,"media_id":sample.media_id,"status":"rejected","error":e.code,"message":str(e)}
+            except Exception as e:
+                LOG.error("Unexpected batch sample error: %s",type(e).__name__)
+                return {"analyte":sample.analyte,"media_id":sample.media_id,"status":"rejected","error":"internal_error","message":"Analysis failed; retry or contact service operator"}
         results=await asyncio.gather(*(one(x) for x in data.samples))
         ok=sum(x["status"]=="estimated" for x in results)
         return {"batch_id":data.batch_id,"status":"completed" if ok==len(results) else "partial" if ok else "failed","results":results}
+
+@app.get("/ready")
+def ready():
+    keys()
+    return {"status":"ready","algorithm":VERSION,"chemical_accuracy_validated":False,
+            "calibration_availability":"managed_by_backend"}
+@app.get("/v1/models")
+def models(request:Request):
+    authorize(request)
+    return {"models":[{"version":VERSION,"status":"supported","kind":"monotonic_calibration"}],
+            "experimental_models_served":False}
+@app.get("/metrics")
+def get_metrics(request:Request):
+    authorize(request)
+    return metrics.snapshot()
+@app.post("/v1/images/inspect")
+async def image_inspect(request:Request):
+    authorize(request)
+    async with _slots:
+        data=await body(request,InspectRequest)
+        result=await run_in_threadpool(inspect,data.photo,data.protocol)
+        if data.anchor_photo is not None:
+            result["anchor"]=await run_in_threadpool(inspect_anchor,data.photo,data.anchor_photo,data.protocol,data.anchor_roi,data.anchor_max_shift)
+        return result
+@app.post("/v1/calibrations/validate")
+async def validate_calibration(request:Request):
+    key=authorize(request)
+    async with _slots:
+        data=await body(request,ControlRequest)
+        return await run_in_threadpool(check,data,key)
+@app.post("/v1/analyze/replicates")
+async def replicate_analysis(request:Request):
+    key=authorize(request)
+    async with _slots:
+        data=await body(request,ReplicateRequest)
+        return await run_in_threadpool(replicates,data,key)
+@app.post("/v1/ammonia/convert")
+async def ammonia(request:Request):
+    authorize(request)
+    async with _slots:
+        data=await body(request,AmmoniaRequest)
+        return convert(data)
