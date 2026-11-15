@@ -11,6 +11,17 @@ class Roi(Strict):
     y: int = Field(ge=0)
     width: int = Field(ge=16)
     height: int = Field(ge=16)
+class GeometryPolicy(Strict):
+    # A textured fiducial attached to the holder, not the liquid itself.
+    anchor: Roi
+    max_shift: int = Field(default=4,ge=1,le=8)
+    min_correlation: float = Field(default=.92,ge=.85,le=.99)
+    min_focus_ratio: float = Field(default=.5,ge=.4,le=1)
+    @model_validator(mode="after")
+    def size(self):
+        if self.anchor.width>64 or self.anchor.height>64:
+            raise ValueError("Anchor must be 16–64 pixels per side")
+        return self
 class Protocol(Strict):
     width: int = Field(ge=100, le=4096)
     height: int = Field(ge=100, le=4096)
@@ -21,6 +32,7 @@ class Protocol(Strict):
     sample_volume_ml: float = Field(gt=0, le=1000)
     min_salinity_ppt: float = Field(ge=0, le=60)
     max_salinity_ppt: float = Field(ge=0, le=60)
+    geometry_policy: GeometryPolicy | None = None
     @model_validator(mode="after")
     def geometry(self):
         a,b=self.sample,self.reference
@@ -30,6 +42,12 @@ class Protocol(Strict):
             raise ValueError("ROIs overlap")
         if self.min_salinity_ppt>self.max_salinity_ppt or self.tolerance_seconds>self.reaction_seconds/4:
             raise ValueError("Invalid salinity or timing range")
+        if self.geometry_policy:
+            q=self.geometry_policy.anchor;m=self.geometry_policy.max_shift
+            if q.x<m or q.y<m or q.x+q.width+m>self.width or q.y+q.height+m>self.height:
+                raise ValueError("Anchor outside search margin")
+            if any(q.x-m<r.x+r.width and r.x<q.x+q.width+m and q.y-m<r.y+r.height and r.y<q.y+q.height+m for r in (a,b)):
+                raise ValueError("Anchor search region overlaps optical ROI")
         return self
 class Photo(Strict):
     image_b64: str = Field(min_length=12,max_length=6_990_508)

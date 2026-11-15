@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'scripts/train_glass_keypoints.py'
+      - 'scripts/train_glass_heatmap.py'
       - '.github/workflows/research.yml'
 jobs:
   glass-keypoints:
@@ -34,3 +35,31 @@ jobs:
           name: glass-keypoint-research
           path: data/glass-research.json
           retention-days: 14
+  glass-heatmap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'huggingface_hub==0.36.0' 'numpy==2.3.5' 'Pillow==12.3.0'
+      - run: pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Train research heatmap CNN
+        env:
+          HF_HUB_DISABLE_XET: '1'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          python - <<'PY'
+          from huggingface_hub import snapshot_download
+          import subprocess
+          rev="47c9e6d99258055033dd09ead494948c230ed715"
+          root=snapshot_download(repo_id="tlpss/gitw-256x256",repo_type="dataset",revision=rev,local_dir="data/gitw",max_workers=8)
+          subprocess.run(["python","scripts/train_glass_heatmap.py",root,"--revision",rev,"--out","data/glass-heatmap"],check=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glass-heatmap-research
+          path: data/glass-heatmap/
+          retention-days: 30
