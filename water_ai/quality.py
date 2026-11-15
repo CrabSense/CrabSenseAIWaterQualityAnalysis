@@ -36,7 +36,7 @@ def check(req,key):
     out=analyze(req.sample,key)
     err=abs(out["value"]-req.expected)
     return {"status":"passed" if err<=req.max_error else "failed","calibration_id":out["calibration_id"],
-            "analyte":out["analyte"],"unit":out["unit"],"expected":req.expected,"estimated":out["value"],
+            "analyte":out["analyte"],"unit":out["unit"],"algorithm":out["algorithm"],"expected":req.expected,"estimated":out["value"],
             "absolute_error":err,"max_error":req.max_error,"media_id":out["media_id"],
             "evidence":out["evidence"],"action":"continue" if err<=req.max_error else "block_and_recalibrate"}
 

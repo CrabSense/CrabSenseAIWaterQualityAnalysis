@@ -71,6 +71,7 @@ def train_manifest(manifest,root):
         photo=Photo(image_b64=base64.b64encode(path.read_bytes()).decode(),media_id=row["media_id"],
                     reaction_seconds=row["reaction_seconds"],salinity_ppt=row["salinity_ppt"])
         reading=extract(photo,p)
+        if row.get("sha256") not in (None,reading["sha256"]):raise ValueError("Manifest image checksum mismatch")
         if reading["sha256"] in hashes or photo.media_id in ids:raise ValueError("Duplicate image/media")
         hashes.add(reading["sha256"]);ids.add(photo.media_id)
         c=float(row["concentration"])

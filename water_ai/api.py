@@ -7,7 +7,9 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from .schemas import CalibrationRequest, AnalyzeRequest, BatchRequest
-from .calibration import fit, analyze, VERSION
+from .calibration import fit, analyze, inspect_calibration, canonical, VERSION, GEOMETRY_VERSION
+import hashlib
+from contextlib import asynccontextmanager
 from .vision import AnalysisError
 from .catalog import catalog
 from .schemas import InspectRequest, ControlRequest, ReplicateRequest, AmmoniaRequest
@@ -21,6 +23,14 @@ app=FastAPI(title="CrabSense Water AI",version="1.0.0")
 LOG=logging.getLogger("water_ai")
 MAX_BODY=40*1024*1024
 _slots=asyncio.Semaphore(2)
+@asynccontextmanager
+async def admission():
+    try:
+        await asyncio.wait_for(_slots.acquire(),timeout=5)
+    except TimeoutError:
+        raise HTTPException(503,"AI service busy; retry later",headers={"Retry-After":"5"})
+    try:yield
+    finally:_slots.release()
 def keys():
     api=os.environ.get("WATER_AI_API_KEY","")
     signing=os.environ.get("WATER_AI_SIGNING_KEY","")
@@ -36,7 +46,7 @@ def authorize(request):
 async def observe(request,call_next):
     # Known routes only to keep metrics cardinality bounded.
     known={"/health","/ready","/v1/assays","/v1/calibrations/fit","/v1/analyze","/v1/batches/analyze",
-           "/v1/images/inspect","/v1/calibrations/validate","/v1/analyze/replicates","/v1/ammonia/convert","/v1/models"}
+           "/v1/images/inspect","/v1/calibrations/inspect","/v1/calibrations/validate","/v1/analyze/replicates","/v1/ammonia/convert","/v1/models","/metrics"}
     route=request.url.path if request.url.path in known else "other"
     start=monotonic()
     try:
@@ -74,19 +84,21 @@ def assays(request:Request):
 @app.post("/v1/calibrations/fit")
 async def calibrate(request:Request):
     key=authorize(request)
-    async with _slots:
+    async with admission():
         data=await body(request,CalibrationRequest)
+        if os.environ.get("WATER_AI_REQUIRE_GEOMETRY","0")=="1" and data.protocol.geometry_policy is None:
+            raise HTTPException(422,"Geometry policy required for new calibrations")
         return await run_in_threadpool(fit,data,key)
 @app.post("/v1/analyze")
 async def single(request:Request):
     key=authorize(request)
-    async with _slots:
+    async with admission():
         data=await body(request,AnalyzeRequest)
         return await run_in_threadpool(analyze,data,key)
 @app.post("/v1/batches/analyze")
 async def batch(request:Request):
     key=authorize(request)
-    async with _slots:
+    async with admission():
         data=await body(request,BatchRequest)
         async def one(sample):
             try:return await run_in_threadpool(analyze,sample,key)
@@ -106,7 +118,8 @@ def ready():
 @app.get("/v1/models")
 def models(request:Request):
     authorize(request)
-    return {"models":[{"version":VERSION,"status":"supported","kind":"monotonic_calibration"}],
+    return {"models":[{"version":VERSION,"status":"supported_legacy","kind":"monotonic_calibration"},
+                      {"version":GEOMETRY_VERSION,"status":"supported","kind":"geometry_gated_calibration"}],
             "experimental_models_served":False}
 @app.get("/metrics")
 def get_metrics(request:Request):
@@ -115,7 +128,7 @@ def get_metrics(request:Request):
 @app.post("/v1/images/inspect")
 async def image_inspect(request:Request):
     authorize(request)
-    async with _slots:
+    async with admission():
         data=await body(request,InspectRequest)
         result=await run_in_threadpool(inspect,data.photo,data.protocol)
         if data.anchor_photo is not None:
@@ -124,18 +137,29 @@ async def image_inspect(request:Request):
 @app.post("/v1/calibrations/validate")
 async def validate_calibration(request:Request):
     key=authorize(request)
-    async with _slots:
+    async with admission():
         data=await body(request,ControlRequest)
         return await run_in_threadpool(check,data,key)
 @app.post("/v1/analyze/replicates")
 async def replicate_analysis(request:Request):
     key=authorize(request)
-    async with _slots:
+    async with admission():
         data=await body(request,ReplicateRequest)
         return await run_in_threadpool(replicates,data,key)
 @app.post("/v1/ammonia/convert")
 async def ammonia(request:Request):
     authorize(request)
-    async with _slots:
+    async with admission():
         data=await body(request,AmmoniaRequest)
         return convert(data)
+
+@app.post("/v1/calibrations/inspect")
+async def signed_inspection(request:Request):
+    key=authorize(request)
+    async with admission():
+        data=await body(request,AnalyzeRequest)
+        artifact,reading=await run_in_threadpool(inspect_calibration,data,key)
+        return {"status":"optical_roi_pass","algorithm":artifact["algorithm"],
+                "calibration_id":hashlib.sha256(canonical(artifact)).hexdigest(),"evidence":reading,
+                "geometry_required":artifact["algorithm"]==GEOMETRY_VERSION,
+                "vial_identity_verified":False,"liquid_level_verified":False}
