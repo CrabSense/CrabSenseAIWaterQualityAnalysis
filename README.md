@@ -43,3 +43,11 @@ Sera chart values are manufacturer reference levels, not RGB calibration. VASTOC
 
 ## Work areas
 vision.py = image processing; calibration.py = model fit/inference; api.py/schemas.py = contract; tests + Docker + GitHub Actions = QA. All code changes consolidated in one feature commit.
+
+## Quality/monitoring and offline training
+- POST /v1/images/inspect: photo + protocol; returns RGB/HSV/Lab/optical-density proxy and ROI diagnostics. Optional anchor_photo + anchor_roi with textured fixed-chamber fiducial detects shift/focus relative to reference; not actual liquid-level, vial identity or bubble classification. V1 inference is unchanged and does not enforce optional anchor check. BE should call inspection and enforce approved QC before production use.
+- POST /v1/calibrations/validate: {sample: AnalyzeRequest, expected, max_error}; independent control check; BE persists pass/fail and revokes/blocks calibration on failure. AI has no DB.
+- POST /v1/analyze/replicates: {samples:[AnalyzeRequest,...],max_range,replicate_kind}; returns mean, SD, observed range, pass/fail; no statistical confidence interval.
+- POST /v1/ammonia/convert: explicit verified measurand and pH/temp/salinity timestamps; conservative saltwater Whitfield regression domain, not a toxicity threshold or automatic conversion of an unknown kit. BE must obtain contemporaneous calibrated sensors and verify measured unit before use.
+- GET /ready: service readiness only. GET /v1/models and /metrics (authenticated): supported algorithm and bounded process-level counters/latency sums. No auto model deployment or rollback; v1 pinned calibration remains served. Offline candidates must be validated and approved before a future versioned inference release.
+- [Dataset registry and training](docs/datasets.md): source links, exact-kit manifest, grouped train/validation/test, compares monotonic, Ridge and PLS regression. Synthetic fixture test exercises actual training, not chemical accuracy. No downloaded exact-kit dataset or production weights. Independent BE integration of new endpoints, QC storage, alerts and model registry is a separate change.

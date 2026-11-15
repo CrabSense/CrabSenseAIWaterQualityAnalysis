@@ -71,3 +71,39 @@ class BatchRequest(Strict):
         if self.mode=="scheduled" and names!={"NO2","NO3","NH3"}:
             raise ValueError("Scheduled batches require all three analytes")
         return self
+
+class InspectRequest(Strict):
+    photo: Photo
+    protocol: Protocol
+    anchor_photo: Photo | None = None
+    anchor_roi: Roi | None = None
+    anchor_max_shift: int = Field(default=4,ge=1,le=8)
+    @model_validator(mode="after")
+    def anchor_pair(self):
+        if (self.anchor_photo is None)!=(self.anchor_roi is None):
+            raise ValueError("Anchor photo and ROI must be supplied together")
+        return self
+class ControlRequest(Strict):
+    sample: AnalyzeRequest
+    expected: float = Field(ge=0,le=10000)
+    max_error: float = Field(gt=0,le=1000)
+class ReplicateRequest(Strict):
+    samples: list[AnalyzeRequest] = Field(min_length=2,max_length=5)
+    max_range: float = Field(gt=0,le=1000)
+    replicate_kind: Literal["same_preparation","independent_preparations"]
+    @model_validator(mode="after")
+    def unique_media(self):
+        if len({s.media_id for s in self.samples})!=len(self.samples):
+            raise ValueError("Replicate media must be distinct")
+        return self
+class AmmoniaRequest(Strict):
+    value: float = Field(ge=0,le=10000)
+    unit: Literal["mg/L TAN-N","mg/L total ammonia as NH3","mg/L NH4","mg/L NH3"]
+    ph: float = Field(ge=6,le=9.5)
+    temperature_c: float = Field(ge=10,le=35)
+    salinity_ppt: float = Field(ge=1,le=35)
+    sample_at: datetime
+    ph_at: datetime
+    temperature_at: datetime
+    salinity_at: datetime
+    max_age_seconds: int = Field(default=300,ge=1,le=900)

@@ -1,0 +1,36 @@
+name: Water AI research benchmark
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'scripts/train_glass_keypoints.py'
+      - '.github/workflows/research.yml'
+jobs:
+  glass-keypoints:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'huggingface_hub==0.36.0' 'numpy==2.3.5' 'Pillow==12.3.0'
+      - name: Download public CC BY 4.0 geometry data and fit research baseline
+        env:
+          HF_HUB_DISABLE_XET: '1'
+          OPENBLAS_NUM_THREADS: '2'
+        run: |
+          python - <<'PY'
+          from huggingface_hub import snapshot_download
+          from pathlib import Path
+          import subprocess
+          revision="47c9e6d99258055033dd09ead494948c230ed715"
+          root=Path(snapshot_download(repo_id="tlpss/gitw-256x256",repo_type="dataset",revision=revision,local_dir="data/gitw",max_workers=8))
+          subprocess.run(["python","scripts/train_glass_keypoints.py",str(root),"--revision",revision,"--out","data/glass-research.json"],check=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glass-keypoint-research
+          path: data/glass-research.json
+          retention-days: 14
