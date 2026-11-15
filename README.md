@@ -1,66 +1,45 @@
 # CrabSenseAIWaterQualityAnalysis
 
-> Dịch vụ **AI Decision Support** + **phân tích chất lượng nước** cho CrabSense.
+Dịch vụ AI đo màu nước độc lập của CrabSense. Python/FastAPI; không phải firmware hay hệ thống nhận diện cua. Mã nhận diện cua thuộc repo ai-molting-crabs. Các chức năng decision support tổng hợp video, IoT và history trong README ban đầu là định hướng dài hạn, chưa được triển khai trong service này.
 
-Theo sheet `10_Ghi_chu`: **không gọi module “AI Detection” đơn thuần** — gọi **AI Decision Support**:
+## Phạm vi v1
+- NO2 Sera, NO3 VASTOCEAN, NH3/NH4 Thủy Phước.
+- Computer vision: JPEG/PNG, ROI mẫu và ROI tham chiếu, median RGB, kiểm tra ánh sáng, độ đồng nhất, clipping, hướng ảnh và độ mặn/thời gian.
+- Học đường hiệu chuẩn từ ít nhất 3 nồng độ khác nhau gồm mẫu trắng 0; hỗ trợ ảnh lặp. Chọn kênh RGB bằng tập train, kiểm tra mẫu đối chứng độc lập, nội suy đơn điệu; không ngoại suy hoặc tạo confidence giả.
+- API phân tích 1 mẫu hoặc batch 1–3 mẫu; lịch định kỳ yêu cầu đủ 3 chất và xử lý ảnh đồng thời. Lỗi từng mẫu không làm mất kết quả khác.
+- Artifact hiệu chuẩn ký HMAC-SHA256, pin khu, camera, loại kit, revision, lô, đơn vị và ngày hết hạn. Không có DB riêng: BE sở hữu lịch, ảnh, quyền truy cập, thu hồi calibration, phiên đo và kết quả. AI không gửi lệnh bơm/van và không tự động tính NH3 từ NH4/TAN.
 
-> Video + IoT + History + Manual Inspection → Decision → Recommendation (+ Feedback / Dataset)
+## Chạy local
+Python 3.12:
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+export WATER_AI_API_KEY="$(python -c 'import secrets;print(secrets.token_hex(32))')"
+export WATER_AI_SIGNING_KEY="$(python -c 'import secrets;print(secrets.token_hex(32))')"
+uvicorn water_ai.api:app --host 127.0.0.1 --port 8080
+# Terminal khác:
+python -m pytest -q
+```
+Docker: docker build -t crabsense-water-ai . ; docker run --rm --env-file .env -p 127.0.0.1:8080:8080 crabsense-water-ai. Set both keys independently; use a secret manager in production. Keep signing key stable across restarts; rotation invalidates old tokens. Only BE or trusted edge should call service over private network/TLS. Do not expose directly to browser or public internet. Service authenticates machine, not end-user/farm authorization. Limit reverse proxy body to 40 MiB and enforce request timeouts. One service instance has a two-request processing gate, batch up to three parallel image operations.
 
-## Vai trò
+## API
+All endpoints except GET /health require header X-AI-Key. JSON uses snake_case; no arbitrary remote image URLs.
+| Method | Path | Purpose |
+|---|---|---|
+| GET | /health | Service credentials/config ready; not a chemical readiness check |
+| GET | /v1/assays | Kit references, Sera chart levels, known unknowns |
+| POST | /v1/calibrations/fit | Fit signed calibration from standards and independent validation |
+| POST | /v1/analyze | Estimate one sample using signed artifact |
+| POST | /v1/batches/analyze | Analyze 1–3 samples; scheduled requires exactly all three |
 
-| Mục | Nội dung (Excel) |
-|-----|------------------|
-| Module | MOD-AI (sheet 03_Module) |
-| FR | FR-5.1 … FR-5.8, FR-9.6 WQ Report, FR-9.7 AI Accuracy |
-| Platform | Python service + gọi API BE |
-| Phụ trách | Member 4 (AI) |
+OpenAPI: /docs. Example exact payloads: tests/test_water_ai.py. Each photo: image_b64 (raw image encoded Base64), media_id, reaction_seconds, salinity_ppt; standards also concentration. Calibration: area_id, camera_id, analyte, unit, kit, kit_revision, reagent_lot, protocol, standards, validation, max_validation_error, valid_until (timezone-aware <=90 days). Protocol: image width/height, sample/reference ROI x/y/width/height, reaction_seconds, tolerance_seconds, sample_volume_ml, salinity range. Inference: photo + area_id, camera_id, analyte, reagent_lot, calibration_token. Batch: batch_id, mode, samples (full inference requests). Single rejects with 422 error code; batch returns completed/partial/failed and per-sample status. 40 MiB total JSON / 5 MiB decoded per photo / 8 MP maximum, so compress standards accordingly. No image is stored in the AI process.
 
-## Chức năng AI Decision Support (Excel FR-5)
+## BE integration (next task; not wired yet)
+CrabSenseBE downloads authorized private media from storage, calls fit, and saves returned calibration_token, calibration_id, algorithm, curve, validation, kit revision and expiry with its calibration record. BE checks revocation and farm/camera/media ownership before every inference request. Pass image bytes, not a public URL. Persist returned value/unit/evidence, algorithm, calibration ID and job/batch/source IDs in WaterAnalysisRuns. No automatic persistence inside AI; BE is responsible for idempotency, duplicate sample detection across runs, capture timing and audit. Existing C# estimator must be explicitly replaced or version-routed after integration; do not mix V1 C# curves with this service. No changes to BE in this commit.
 
-| FR | Chức năng | Bảng / API |
-|----|-----------|------------|
-| FR-5.1 | Phân loại trạng thái + confidence: `normal` / `pre_molt` / `molting` / `softshell` | `ai_detection_result` → `POST /api/ai/detections` |
-| FR-5.2 | Tự ghi `molting_record` khi molting/softshell | internal + BE |
-| FR-5.3 | Hỗ trợ Manual Inspection checklist | `manual_inspection` |
-| FR-5.4 | AI Feedback Correct/Wrong → dataset retrain | `ai_feedback`, `ai_dataset_item` |
-| FR-5.5 | Decision Engine recommendation: harvest | continue | treat | move | watch | `ai_recommendation` |
-| FR-5.6 | Recommendation outcome (accuracy) | PATCH outcome |
-| FR-5.7 | Dataset Management (upload/approve/label/export YOLO) | `ai_dataset*` |
-| FR-5.8 | Báo cáo AI Accuracy | `v_ai_accuracy`, `v_recommendation_accuracy` |
+## Laboratory acceptance before operational use
+Sera chart values are manufacturer reference levels, not RGB calibration. VASTOCEAN and Thủy Phước numeric chart/units still need verified instructions; no invented values. Fit from actual known-concentration solutions in the physical chamber, same kit/lot/temperature/salinity, fixed camera exposure/white balance and stable LED/reference patch. Select correct measured unit (mg/L NO2, mg/L NO3, mg/L NH3, mg/L NH4 or mg/L TAN-N); only free NH3 is NH3. Test repeatability, interference, detection/quantitation limits and comparison to reference lab method; set acceptance criteria before treatment decisions. Independent validation error is not statistical uncertainty or proof of chemical accuracy. Synthetic test PNGs verify software only. No trained CNN weights, dataset or physical hardware validation included. Training here means fitting monotonic calibration, not deep learning.
 
-## Phân tích Water Quality
-
-- Tiêu thụ time-series từ IoT (`sensor_data`, `water_measurement`)
-- Báo cáo / anomaly hỗ trợ FR-9.6 Water Quality Report
-- Có thể kết hợp ngưỡng `alert_threshold` (engine alert nằm ở BE)
-
-## Input Decision Engine (Excel)
-
-1. **Video** — `video_capture` + detection label/confidence  
-2. **IoT snapshot** — temp, pH, DO, salinity, level (`iot_snapshot_json`)  
-3. **History** — molting / ops correlation (`operation_log`)  
-4. **Manual** — checklist inspection  
-
-Output: `recommended_action` + `confidence` + `reason` → operator act → `outcome` correct/wrong.
-
-## API phía BE
-
-- `POST /api/ai/detections`
-- `POST /api/ai/feedback`, `/api/ai/recommendations`, `/api/ai/datasets`…
-- `GET /api/reports/ai-accuracy`, `/api/reports/water-quality`
-- Nguồn video: `POST/GET /api/videos`
-
-## Stack đề xuất
-
-- Python 3.11+ (FastAPI / batch worker)
-- YOLO (hoặc model phân loại lột) + export dataset
-- Client HTTP tới CrabSenseBE
-- (Tuỳ chọn) notebook phân tích WQ / accuracy
-
-## Liên kết
-
-- **Edge:** kết quả WQ/AI local đẩy vào [CrabSenseKiosk](https://github.com/CrabSense/CrabSenseKiosk) để đóng gói HDF5 + sync BE
-- Video capture mobile: [CrabSenseApp](https://github.com/CrabSense/CrabSenseApp)
-- API / DB: [CrabSenseBE](https://github.com/CrabSense/CrabSenseBE)
-- IoT data: [CrabSenseIot](https://github.com/CrabSense/CrabSenseIot)
-- Review UI: [CrabSenseFE](https://github.com/CrabSense/CrabSenseFE)
+## Work areas
+vision.py = image processing; calibration.py = model fit/inference; api.py/schemas.py = contract; tests + Docker + GitHub Actions = QA. All code changes consolidated in one feature commit.
