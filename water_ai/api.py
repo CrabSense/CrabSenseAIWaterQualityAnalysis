@@ -15,6 +15,8 @@ from .catalog import catalog
 from .schemas import InspectRequest, ControlRequest, ReplicateRequest, AmmoniaRequest
 from .quality import inspect, check, replicates
 from .ammonia import convert
+from .thuy_phuoc import reference, lookup
+from .schemas import ThuyPhuocLookupRequest
 from .metrics import metrics
 from .geometry import inspect_anchor
 from time import monotonic
@@ -46,7 +48,7 @@ def authorize(request):
 async def observe(request,call_next):
     # Known routes only to keep metrics cardinality bounded.
     known={"/health","/ready","/v1/assays","/v1/calibrations/fit","/v1/analyze","/v1/batches/analyze",
-           "/v1/images/inspect","/v1/calibrations/inspect","/v1/calibrations/validate","/v1/analyze/replicates","/v1/ammonia/convert","/v1/models","/metrics"}
+           "/v1/images/inspect","/v1/calibrations/inspect","/v1/calibrations/validate","/v1/analyze/replicates","/v1/ammonia/convert","/v1/ammonia/thuy-phuoc/reference","/v1/ammonia/thuy-phuoc/lookup","/v1/models","/metrics"}
     route=request.url.path if request.url.path in known else "other"
     start=monotonic()
     try:
@@ -163,3 +165,15 @@ async def signed_inspection(request:Request):
                 "calibration_id":hashlib.sha256(canonical(artifact)).hexdigest(),"evidence":reading,
                 "geometry_required":artifact["algorithm"]==GEOMETRY_VERSION,
                 "vial_identity_verified":False,"liquid_level_verified":False}
+
+@app.get("/v1/ammonia/thuy-phuoc/reference")
+def thuy_phuoc_reference(request: Request):
+    authorize(request)
+    return reference()
+
+@app.post("/v1/ammonia/thuy-phuoc/lookup")
+async def thuy_phuoc_lookup(request: Request):
+    authorize(request)
+    async with admission():
+        data=await body(request,ThuyPhuocLookupRequest)
+        return lookup(data)
