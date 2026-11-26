@@ -1,3 +1,4 @@
+from .thuy_phuoc import reference
 """Reference metadata only, never a calibrated model."""
 def catalog():
     return [
@@ -9,4 +10,5 @@ def catalog():
       {"analyte":"NO3","kit":"VASTOCEAN","revision":"unverified","sample_ml":5,"reaction_seconds":120,
        "chart_levels":[],"unit":"mg/L NO3","status":"third-party directions; verify kit and powder dosing"},
       {"analyte":"NH3","kit":"Thủy Phước","revision":"unverified","sample_ml":5,"reaction_seconds":600,
-       "chart_levels":[],"unit":None,"status":"verify chart measurand and instructions; no free ammonia conversion"}]
+       "chart_levels":reference()["chart_levels"],"unit":None,"printed_unit":"mg/L","reference":reference(),
+       "status":"photo transcription only; verify chart measurand and instructions; no automatic free ammonia conversion"}]

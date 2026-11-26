@@ -125,3 +125,20 @@ class AmmoniaRequest(Strict):
     temperature_at: datetime
     salinity_at: datetime
     max_age_seconds: int = Field(default=300,ge=1,le=900)
+
+class ThuyPhuocLookupRequest(Strict):
+    sample_id: str = Field(min_length=1,max_length=128)
+    media_id: str = Field(min_length=1,max_length=128)
+    value: float = Field(ge=0,le=10000)
+    input_basis: Literal["chart","table_row"]
+    ph: float = Field(ge=0,le=14)
+    sample_at: datetime
+    ph_at: datetime
+    temperature_c: float | None = Field(default=None,ge=-10,le=60)
+    temperature_at: datetime | None = None
+    max_age_seconds: int = Field(default=10,ge=1,le=300)
+    @model_validator(mode="after")
+    def temperature_pair(self):
+        if (self.temperature_c is None)!=(self.temperature_at is None):
+            raise ValueError("Temperature and timestamp must be supplied together")
+        return self
