@@ -289,7 +289,11 @@ public sealed class WaterBenchCrossIntegrationTests
     [Fact]
     public async Task ScheduledThreeAnalytes_RealBackendAndPostgres_DuplicateLossRecoveryAndScope()
     {
-        var cs=Connection();var at=DateTimeOffset.UtcNow.AddMinutes(-30);var f=await Seed(cs,at);
+        var cs=Connection();var at=DateTimeOffset.UtcNow.AddMinutes(-30);
+        // Deterministic .NET submicrosecond clock evidence; Python datetime must round-trip the wire time.
+        at=at.AddTicks(7-at.Ticks%10);
+        Assert.Equal(7L,at.Ticks%10);
+        var f=await Seed(cs,at);
         var root=Path.Combine(Path.GetTempPath(),"water-bench-ci-"+Guid.NewGuid().ToString("N"));
         var storage=new PrivateStorage();using var server=Server(cs,f,storage);
         using var direct=server.CreateClient();direct.BaseAddress=Origin;
@@ -434,6 +438,7 @@ public sealed class WaterBenchCrossIntegrationTests
                 using var converted=await FarmPost(recoveredClient,resultsPath+"/NH3/ammonia-reference",ammonia,f.Admin);
                 var reference=await Data(converted);
                 Assert.Equal("estimated",reference.GetProperty("result").GetProperty("status").GetString());
+                Assert.Equal(at.AddSeconds(2),reference.GetProperty("environment").GetProperty("sampleAt").GetDateTimeOffset());
                 Assert.False(reference.GetProperty("chemicalResultValidated").GetBoolean());
                 using var referenceReplay=await FarmPost(recoveredClient,resultsPath+"/NH3/ammonia-reference",ammonia,f.Admin);
                 Assert.Equal(reference.GetProperty("requestId").GetGuid(),(await Data(referenceReplay)).GetProperty("requestId").GetGuid());
