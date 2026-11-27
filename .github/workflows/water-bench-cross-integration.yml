@@ -1,0 +1,99 @@
+name: Water Bench Private Cross Integration
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: private-water-bench-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cross-integration:
+    name: Kiosk + BE + real Water AI + PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: water_bench_ci
+          POSTGRES_USER: water_bench_ci
+          POSTGRES_PASSWORD: water-bench-ci-only
+        ports:
+          - 55439:5432
+        options: >-
+          --health-cmd "pg_isready -U water_bench_ci -d water_bench_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout reviewed public Kiosk
+        uses: actions/checkout@v4
+        with:
+          repository: CrabSense/CrabSenseKiosk
+          ref: 150f9d56278f70b79b66edc9dbab3fb5cd576e47
+          path: cross-kiosk
+          persist-credentials: false
+      - name: Checkout reviewed public BE
+        uses: actions/checkout@v4
+        with:
+          repository: CrabSense/CrabSenseBE
+          ref: a9d62d00840faa3c2c0ef4a999c7e120b884e2fe
+          path: cross-kiosk/tests/_backend
+          persist-credentials: false
+      - name: Verify public dependency pins and install private test fixture
+        run: |
+          test "$(git -C cross-kiosk rev-parse HEAD)" = 150f9d56278f70b79b66edc9dbab3fb5cd576e47
+          test "$(git -C cross-kiosk/tests/_backend rev-parse HEAD)" = a9d62d00840faa3c2c0ef4a999c7e120b884e2fe
+          cp tests/cross_integration/WaterBenchCrossIntegrationTests.cs cross-kiosk/tests/WaterBench.CrossIntegration/WaterBenchCrossIntegrationTests.cs
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Start private Water AI locally
+        env:
+          WATER_AI_API_KEY: synthetic-water-ai-api-key-ci-only-12345
+          WATER_AI_SIGNING_KEY: synthetic-water-ai-signing-key-ci-only-67890
+          WATER_AI_REQUIRE_GEOMETRY: '0'
+        run: |
+          python -m pip install -r requirements.txt
+          python -m uvicorn water_ai.api:app --host 127.0.0.1 --port 55440 > "$RUNNER_TEMP/water-ai.log" 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:55440/ready; then exit 0; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/water-ai.log"
+          exit 1
+      - name: Run required integration tests
+        working-directory: cross-kiosk
+        env:
+          WATER_BENCH_CI_DB: Host=127.0.0.1;Port=55439;Database=water_bench_ci;Username=water_bench_ci;Password=water-bench-ci-only
+        run: |
+          dotnet test tests/WaterBench.CrossIntegration/WaterBench.CrossIntegration.csproj -c Release --logger "trx;LogFileName=water-bench-ai.trx" --results-directory TestResults/WaterBench
+          python3 - <<'PY'
+          import xml.etree.ElementTree as E
+          from pathlib import Path
+          c = E.parse(Path('TestResults/WaterBench/water-bench-ai.trx')).find('.//{*}Counters').attrib
+          assert int(c['total']) >= 1 and int(c['passed']) == int(c['total']) and int(c['failed']) == 0, c
+          print('Water Bench private integration counters:', c)
+          PY
+      - name: Summarize integration
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as E
+          p=Path('cross-kiosk/TestResults/WaterBench/water-bench-ai.trx')
+          result=E.parse(p).find('.//{*}Counters').attrib if p.exists() else 'TRX missing; inspect test step'
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('Private Water Bench integration: '+str(result)+'\n')
+          PY
