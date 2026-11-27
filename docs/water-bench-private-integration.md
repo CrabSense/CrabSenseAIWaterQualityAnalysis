@@ -4,3 +4,5 @@ The public Kiosk repository cannot use its GITHUB_TOKEN to checkout this private
 P2.4.6.1: pin reviewed public Kiosk ceb194a3b285738ac3a41a9f27d64071eb61db98 and BE 14ccffdb9633b46a99e39187dba82db8990b4b55. Keep private real AI integration with synthetic data and PostgreSQL. This refreshes integration dependencies, not coverage for every client or chemical accuracy; CI required.
 
 P2.4.6.1 repair: CI #3 failed at ammonia equilibrium HTTP 502. Candidate BE PR #110 commit 3a24a7329db90e5603ba2939e2ca5d81a2ee88a3 is pinned specifically to validate the timestamp boundary fix before merge; public Kiosk pin advanced to merged 65b781dc3a4eae9ecbd3b8db47dfb688f35bc46a. Force 7th fractional digit in fixture and assert original persisted sample time. Do not merge AI PR before BE #110 CI and integration succeed and backend fix is merged. No bypass of 502, retry or chemical validation.
+
+P2.4.6.1 acceptance: BE #110 merged 59ce2c5; verified its tree 7c8679ab7f52563f9c841563c1b4955f0d727eaf equals the passing candidate tree. Advance pin to merged SHA and rerun private integration. No change to AI behavior.
