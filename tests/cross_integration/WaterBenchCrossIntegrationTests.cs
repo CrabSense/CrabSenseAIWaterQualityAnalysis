@@ -485,13 +485,17 @@ public sealed class WaterBenchCrossIntegrationTests
             recoveredStorage.Replace(pendingAsset.StorageKey,corrupt);
             using(var denied=await FarmPost(client,resultsPath+"/NO3/assessment",freshRequest,f.Admin))
                 Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
-            // Current generic content endpoint checks ACL but does NOT validate receipt SHA.
-            // Detect the mismatch explicitly; do not claim this API rejects corrupt bytes.
-            using(var raw=await Get(client,pendingPath,f.Admin))
+            // M05: restored media must fail closed before any unverified bytes are returned.
+            try
             {
-                Assert.Equal(HttpStatusCode.OK,raw.StatusCode);
-                Assert.NotEqual(pending.GetProperty("sha256").GetString(),Digest(await raw.Content.ReadAsByteArrayAsync()));
+                foreach(var invalid in new[]{corrupt,pendingBytes[..^1],pendingBytes.Concat(new byte[]{0}).ToArray()})
+                {
+                    recoveredStorage.Replace(pendingAsset.StorageKey,invalid);
+                    using var raw=await Get(client,pendingPath,f.Admin);
+                    Assert.Equal(HttpStatusCode.Conflict,raw.StatusCode);
+                }
             }
+            finally{recoveredStorage.Replace(pendingAsset.StorageKey,pendingBytes);}
             Assert.Equal(originalLedger,await Ledger(targetDb));
             recoveredStorage.Replace(pendingAsset.StorageKey,pendingBytes);
             foreach(var item in mediaRows)
@@ -501,6 +505,7 @@ public sealed class WaterBenchCrossIntegrationTests
                 int reads=recoveredStorage.Reads;
                 using(var denied=await Get(client,mediaPath))Assert.Equal(HttpStatusCode.Unauthorized,denied.StatusCode);
                 using(var denied=await Get(client,mediaPath,f.Outsider))Assert.Equal(HttpStatusCode.Forbidden,denied.StatusCode);
+                using(var denied=await Get(client,mediaPath,f.System))Assert.Equal(HttpStatusCode.Forbidden,denied.StatusCode);
                 Assert.Equal(reads,recoveredStorage.Reads);
                 foreach(var reader in new[]{f.Admin,f.Manager,f.Staff})
                 {
@@ -520,11 +525,38 @@ public sealed class WaterBenchCrossIntegrationTests
             try
             {
                 Assert.Equal(1,await targetDb.WaterBenchEvidence.Where(x=>x.Id==imageId).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.PayloadSha256,damagedDigest)));
+                int reads=recoveredStorage.Reads;
+                using(var denied=await Get(client,no2Path,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+                Assert.Equal(reads,recoveredStorage.Reads);
                 using(var denied=await Get(client,receiptPath,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
                 using(var denied=await Get(client,evidencePath,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
             }
             finally
             {await targetDb.WaterBenchEvidence.Where(x=>x.Id==imageId).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.PayloadSha256,image.PayloadSha256));}
+            var originalCapture=image.CaptureId;
+            try
+            {
+                Assert.Equal(1,await targetDb.WaterBenchEvidence.Where(x=>x.Id==imageId).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.CaptureId,(int?)65536)));
+                int reads=recoveredStorage.Reads;
+                using(var denied=await Get(client,no2Path,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+                Assert.Equal(reads,recoveredStorage.Reads);
+            }
+            finally
+            {await targetDb.WaterBenchEvidence.Where(x=>x.Id==imageId).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.CaptureId,originalCapture));}
+            try
+            {
+                Assert.Equal(1,await targetDb.MediaAssets.Where(x=>x.Id==no2Asset.Id).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.IsShared,true)));
+                int reads=recoveredStorage.Reads;
+                using(var denied=await Get(client,no2Path,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+                Assert.Equal(reads,recoveredStorage.Reads);
+            }
+            finally
+            {await targetDb.MediaAssets.Where(x=>x.Id==no2Asset.Id).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.IsShared,false));}
+            using(var restored=await Get(client,no2Path,f.Admin))
+            {
+                Assert.Equal(HttpStatusCode.OK,restored.StatusCode);
+                Assert.Equal(sourceStorage.Copy(no2Asset.StorageKey),await restored.Content.ReadAsByteArrayAsync());
+            }
             var assessment=await targetDb.WaterBenchResultAssessments.AsNoTracking().SingleAsync(x=>x.Id==estimateId);
             var altered=assessment.EvidenceJson.Replace(digest!,new string('0',64),StringComparison.Ordinal);
             Assert.NotEqual(assessment.EvidenceJson,altered);
@@ -549,7 +581,7 @@ public sealed class WaterBenchCrossIntegrationTests
             await JsonSerializer.SerializeAsync(output,new{schema_version=1,scope="isolated_synthetic_postgresql_private_storage_double",
                 geometry_required=GeometryRequired,media_count=mediaRows.Length,receipt_count=inventory.GetProperty("total").GetInt32(),
                 restored=true,source_unchanged=true,missing_rejected=true,acl_rejected=true,inference_hash_rejected=true,
-                receipt_digest_rejected=true,provenance_digest_rejected=true,correct_bytes_verified=true,raw_content_hash_guard=false,
+                receipt_digest_rejected=true,provenance_digest_rejected=true,correct_bytes_verified=true,raw_content_hash_guard=true,
                 production_published=false,real_drive_verified=false});
         }
         finally
@@ -696,6 +728,7 @@ public sealed class WaterBenchCrossIntegrationTests
             try
             {
                 storage.Replace(asset.StorageKey,tampered);
+                using(var raw=await Get(direct,mediaPath,f.Admin))Assert.Equal(HttpStatusCode.Conflict,raw.StatusCode);
                 using var denied=await FarmPost(direct,resultsPath+"/NO2/assessment",no2Request,f.Admin);
                 Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
                 Assert.Empty(await db.WaterBenchAiAttempts.AsNoTracking().ToListAsync());
