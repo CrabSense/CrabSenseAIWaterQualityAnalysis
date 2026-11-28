@@ -45,20 +45,20 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CrabSense/CrabSenseKiosk
-          ref: ad3e21e8a98b64928d811546fec20bed4fead174
+          ref: 34477930b023a2c8735ef95171507d2f9c1962ad
           path: cross-kiosk
           persist-credentials: false
       - name: Checkout reviewed public BE
         uses: actions/checkout@v4
         with:
           repository: CrabSense/CrabSenseBE
-          ref: 7ecaae7a8b674240b14c3dc46ac86cc6e5867e18
+          ref: 66487500b1a8b26b4c0e5105430ff17923567d9a
           path: cross-kiosk/tests/_backend
           persist-credentials: false
       - name: Verify public dependency pins and install private test fixture
         run: |
-          test "$(git -C cross-kiosk rev-parse HEAD)" = ad3e21e8a98b64928d811546fec20bed4fead174
-          test "$(git -C cross-kiosk/tests/_backend rev-parse HEAD)" = 7ecaae7a8b674240b14c3dc46ac86cc6e5867e18
+          test "$(git -C cross-kiosk rev-parse HEAD)" = 34477930b023a2c8735ef95171507d2f9c1962ad
+          test "$(git -C cross-kiosk/tests/_backend rev-parse HEAD)" = 66487500b1a8b26b4c0e5105430ff17923567d9a
           cp tests/cross_integration/WaterBenchCrossIntegrationTests.cs cross-kiosk/tests/WaterBench.CrossIntegration/WaterBenchCrossIntegrationTests.cs
       - uses: actions/setup-dotnet@v4
         with:
