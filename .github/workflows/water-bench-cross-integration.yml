@@ -12,7 +12,15 @@ concurrency:
   cancel-in-progress: true
 jobs:
   cross-integration:
-    name: Kiosk + BE + real Water AI + PostgreSQL
+    name: Kiosk + BE + real Water AI + PostgreSQL (${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: compatibility
+            geometry: '0'
+          - mode: geometry-required
+            geometry: '1'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -62,7 +70,7 @@ jobs:
         env:
           WATER_AI_API_KEY: synthetic-water-ai-api-key-ci-only-12345
           WATER_AI_SIGNING_KEY: synthetic-water-ai-signing-key-ci-only-67890
-          WATER_AI_REQUIRE_GEOMETRY: '0'
+          WATER_AI_REQUIRE_GEOMETRY: ${{ matrix.geometry }}
         run: |
           python -m pip install -r requirements.txt
           python -m uvicorn water_ai.api:app --host 127.0.0.1 --port 55440 > "$RUNNER_TEMP/water-ai.log" 2>&1 &
@@ -75,6 +83,7 @@ jobs:
       - name: Run required integration tests
         working-directory: cross-kiosk
         env:
+          WATER_BENCH_CI_GEOMETRY: ${{ matrix.geometry }}
           WATER_BENCH_CI_DB: Host=127.0.0.1;Port=55439;Database=water_bench_ci;Username=water_bench_ci;Password=water-bench-ci-only
         run: |
           dotnet test tests/WaterBench.CrossIntegration/WaterBench.CrossIntegration.csproj -c Release --logger "trx;LogFileName=water-bench-ai.trx" --results-directory TestResults/WaterBench
@@ -82,7 +91,7 @@ jobs:
           import xml.etree.ElementTree as E
           from pathlib import Path
           c = E.parse(Path('TestResults/WaterBench/water-bench-ai.trx')).find('.//{*}Counters').attrib
-          assert int(c['total']) >= 1 and int(c['passed']) == int(c['total']) and int(c['failed']) == 0, c
+          assert int(c['total']) >= 1 and int(c['executed']) == int(c['total']) and int(c['passed']) == int(c['total']) and int(c['failed']) == 0 and int(c['notExecuted']) == 0, c
           print('Water Bench private integration counters:', c)
           PY
       - name: Summarize integration

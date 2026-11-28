@@ -47,14 +47,33 @@ public sealed class WaterBenchCrossIntegrationTests
     private const string AiKey="synthetic-water-ai-api-key-ci-only-12345";
     private static IConfiguration AiConfig()=>new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
         ["WaterAi:BaseUrl"]=AiOrigin,["WaterAi:ApiKey"]=AiKey}).Build();
+    private static bool GeometryRequired => Environment.GetEnvironmentVariable("WATER_BENCH_CI_GEOMETRY") switch
+    {
+        "0" => false,
+        "1" => true,
+        _ => throw new InvalidOperationException("Explicit geometry test mode required.")
+    };
     private static ColorProtocol Protocol(string a)=>new(100,100,new(8,8,16,16),new(50,50,20,20),"G",
-        a=="NO2"?300:a=="NO3"?120:600,20,5,"synthetic-ci-only",10,20);
-    private static byte[] Optical(int green,int marker,bool jpeg=false)
+        a=="NO2"?300:a=="NO3"?120:600,20,5,"synthetic-ci-only",10,20,
+        GeometryRequired ? new ColorGeometryPolicy(new ColorRoi(65,12,16,16)) : null);
+    private static byte[] Optical(int green,int marker,bool jpeg=false,int shift=0)
     {
         using var bitmap=new SKBitmap(100,100);bitmap.Erase(new SKColor(150,150,150));
         using(var canvas=new SKCanvas(bitmap))
         using(var paint=new SKPaint{Color=new SKColor(150,(byte)green,150)})
         {canvas.DrawRect(0,0,40,40,paint);}
+        // Fixed, deterministic, nonperiodic synthetic fiducial outside both optical ROIs.
+        // The 4px search margin also stays disjoint from the measurement and reference.
+        if(GeometryRequired)
+        {
+            uint seed=123456789;
+            for(int y=0;y<16;y++)for(int x=0;x<16;x++)
+            {
+                seed ^= seed << 13;seed ^= seed >> 17;seed ^= seed << 5;
+                byte level=(byte)(25+seed%205);
+                bitmap.SetPixel(65+x+shift,12+y,new SKColor(level,level,level));
+            }
+        }
         for(int y=88;y<98;y++)for(int x=88;x<98;x++)bitmap.SetPixel(x,y,new SKColor((byte)marker,70,100));
         using var image=SKImage.FromBitmap(bitmap);
         using var data=image.Encode(jpeg?SKEncodedImageFormat.Jpeg:SKEncodedImageFormat.Png,100);
@@ -109,7 +128,32 @@ public sealed class WaterBenchCrossIntegrationTests
                 var fit=await ai.Fit(area.Id,camera.Id,p.Analyte,p.KitName,"ci-synthetic-not-chemical",p.Unit,p.ReagentLot,
                     Protocol(p.Analyte),new[]{Standard(150,1,0),Standard(120,2,1),Standard(90,3,2)},Standard(135,4,.5m),
                     .1m,p.ValidUntil,CancellationToken.None);
+                Assert.Equal(GeometryRequired?WaterAiClient.GeometryAlgorithm:WaterAiClient.Algorithm,fit.Algorithm);
                 p.AiCalibrationId=fit.Id;p.AiCalibrationToken=fit.Token;p.AiAlgorithm=fit.Algorithm;
+                if(GeometryRequired && p.Analyte=="NO3")
+                {
+                    // Use an in-range optical value: geometry alone must reject the moved anchor.
+                    var bytes=Optical(105,21,true,2);
+                    using var request=new HttpRequestMessage(HttpMethod.Post,AiOrigin+"/v1/batches/analyze");
+                    request.Headers.Add("x-ai-key",AiKey);
+                    request.Content=JsonContent.Create(new{
+                        batch_id="geometry-negative-probe",mode="manual",samples=new[]{new{
+                            area_id=area.Id.ToString("D"),camera_id=camera.Id.ToString("D"),
+                            analyte=p.Analyte,reagent_lot=p.ReagentLot,calibration_token=fit.Token,
+                            image_b64=Convert.ToBase64String(bytes),media_id=Guid.NewGuid().ToString("D"),
+                            reaction_seconds=seconds,salinity_ppt=15
+                        }}});
+                    using(var response=await http.SendAsync(request,CancellationToken.None))
+                    {
+                        Assert.Equal(HttpStatusCode.OK,response.StatusCode);
+                        using var probe=JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                        Assert.Equal("failed",probe.RootElement.GetProperty("status").GetString());
+                        var row=probe.RootElement.GetProperty("results")[0];
+                        Assert.Equal("rejected",row.GetProperty("status").GetString());
+                        Assert.Equal("camera_shift",row.GetProperty("error").GetString());
+                        Assert.False(row.TryGetProperty("value",out _));
+                    }
+                }
                 p.KitRevision="ci-synthetic-not-chemical";p.CurveJson=fit.Curve.GetRawText();p.ValidationJson=fit.Validation.GetRawText();
             }
         }
@@ -277,8 +321,10 @@ public sealed class WaterBenchCrossIntegrationTests
             journal.Image(JsonSerializer.SerializeToElement(new{batch_id=Batch,analyte,session_id=sid,capture_id=id}),imageAt);
             if(analyte=="NH3")spool.Nh3Event(new(station,Guid.NewGuid(),conn,Boot,Batch,sid,"image_link",imageAt.AddMilliseconds(100),Master,Slave,
                 Image:new Nh3ImageObservation(id,601500,601000)));
-            // NO3 deliberately outside calibrated range, other channels valid.
-            var bytes=Optical(analyte=="NO3"?65:analyte=="NH3"?120:105,20+id,true);
+            // Compatibility: NO3 outside calibrated color range.
+            // Geometry-required: NO3 inside range but anchor shifted 2px; others aligned.
+            var bytes=Optical(analyte=="NO3"&&!GeometryRequired?65:analyte=="NH3"?120:105,
+                20+id,true,GeometryRequired&&analyte=="NO3"?2:0);
             spool.Frame(new ReceivedFrame((uint)id,(uint)id,100,100,WireProtocol.Crc32(bytes),bytes,imageAt.AddMilliseconds(500)),
                 new{synthetic=true},new BenchMediaIdentity(station,conn,Boot,Batch,analyte,sid,imageAt,Master,Slave));
         }
@@ -429,6 +475,21 @@ public sealed class WaterBenchCrossIntegrationTests
                 Assert.Equal("partial",(await Data(replay)).GetProperty("status").GetString());
                 Assert.Equal(6,await db.WaterBenchAiAttempts.CountAsync());
                 Assert.Equal(2,await db.WaterBenchResultAssessments.CountAsync());
+                if(GeometryRequired)
+                {
+                    var accepted=await db.WaterBenchResultAssessments.AsNoTracking().ToListAsync();
+                    Assert.All(accepted,row=>{
+                        using var evidence=JsonDocument.Parse(row.EvidenceJson);
+                        Assert.Equal(WaterAiClient.GeometryAlgorithm,evidence.RootElement.GetProperty("algorithm").GetString());
+                        var geometry=evidence.RootElement.GetProperty("reading").GetProperty("geometry");
+                        Assert.Equal("aligned",geometry.GetProperty("status").GetString());
+                        Assert.Equal(0,geometry.GetProperty("shift_px")[0].GetInt32());
+                        Assert.Equal(0,geometry.GetProperty("shift_px")[1].GetInt32());
+                        Assert.False(geometry.GetProperty("vial_identity_verified").GetBoolean());
+                        Assert.False(geometry.GetProperty("liquid_level_verified").GetBoolean());
+                    });
+                    Console.WriteLine("T08_GEOMETRY_PERSISTED_ALIGNED_ONLY=1");
+                }
                 using var proof=await Get(recoveredClient,resultsPath+"/NH3/evidence",f.Admin);
                 Assert.Equal("snapshot_verified",(await Data(proof)).GetProperty("provenanceStatus").GetString());
                 using var statuses=await Get(recoveredClient,resultsPath+"/retry-status",f.Admin);
