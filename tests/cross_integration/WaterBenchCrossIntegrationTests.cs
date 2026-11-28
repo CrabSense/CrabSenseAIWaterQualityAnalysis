@@ -28,6 +28,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
 using WaterAiClient = CrabSenseBE.Api.Services.WaterAiClient;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using CrabSenseBE.Infrastructure.Services;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using SkiaSharp;
@@ -207,6 +209,12 @@ public sealed class WaterBenchCrossIntegrationTests
         public byte[] Copy(string key)=>_files[key].ToArray();
         public void Replace(string key,byte[] bytes)=>_files[key]=bytes.ToArray();
         public int Count=>_files.Count;
+        public PrivateStorage IndependentCopy()
+        {
+            var copy=new PrivateStorage();
+            foreach(var item in _files)Assert.True(copy._files.TryAdd(item.Key,item.Value.ToArray()));
+            return copy;
+        }
         public async Task<MediaUploadResult> UploadAsync(Stream data,string fileName,string contentType,string category,CancellationToken ct=default,bool publicRead=false)
         {
             Assert.False(publicRead);Assert.Equal("image/jpeg",contentType);Assert.Contains("04_PhanTichNuoc",category);
@@ -216,7 +224,8 @@ public sealed class WaterBenchCrossIntegrationTests
         }
         public Task EnsurePrivateAccessAsync(string key,CancellationToken ct=default)
         {
-            Assert.True(_files.ContainsKey(key));Interlocked.Increment(ref PrivateChecks);
+            if(!_files.ContainsKey(key))throw AppException.NotFound("Synthetic private media");
+            Interlocked.Increment(ref PrivateChecks);
             if(RejectNextPrivateCheck||DeniedKey==key)
             {RejectNextPrivateCheck=false;throw AppException.Conflict("Synthetic private ACL rejection.");}
             return Task.CompletedTask;
@@ -340,6 +349,212 @@ public sealed class WaterBenchCrossIntegrationTests
         journal.Status(JsonSerializer.SerializeToElement(new{batch_id=Batch,state=2,mask=7,started=7,reacting=0,imaged=7,drained=7}),at.AddSeconds(605));
         var q=new BenchSyncQueue(spool,station);
         return Assert.IsType<BenchBatchEvent>(q.Prepare(Assert.Single(q.Scan().Ready)));
+    }
+    // REC05: source and target use only the explicitly guarded local CI service.
+    // The same production DatabaseBackupService as REC01–04 restores be into a fresh target.
+    private static async Task VerifyMediaRecovery(string cs,Fixture f,PrivateStorage storage,HttpClient source,
+        string receiptPath,string resultsPath,WaterBenchResultController.AssessRequest freshRequest)
+    {
+        var sourceBuilder=new NpgsqlConnectionStringBuilder(cs){Pooling=false};
+        Assert.Equal("127.0.0.1",sourceBuilder.Host);
+        Assert.Equal(55439,sourceBuilder.Port);
+        Assert.Equal("water_bench_ci",sourceBuilder.Database);
+        Assert.Equal("water_bench_ci",sourceBuilder.Username);
+        var pgBin=Environment.GetEnvironmentVariable("WATER_BENCH_REC05_PG_BIN")??throw new InvalidOperationException("Explicit PostgreSQL 16 client path required.");
+        Assert.Equal("/usr/lib/postgresql/16/bin",pgBin);
+        Assert.True(File.Exists(Path.Combine(pgBin,"pg_dump")));
+        Assert.True(File.Exists(Path.Combine(pgBin,"pg_restore")));
+        const string targetName="water_bench_recovery_ci";
+        var targetBuilder=new NpgsqlConnectionStringBuilder(sourceBuilder.ConnectionString){Database=targetName};
+        await using var sourceConnection=new NpgsqlConnection(sourceBuilder.ConnectionString);
+        await sourceConnection.OpenAsync();
+        await using(var identity=new NpgsqlCommand("SELECT current_database() || ':' || current_user",sourceConnection))
+            Assert.Equal("water_bench_ci:water_bench_ci",(string)(await identity.ExecuteScalarAsync())!);
+        await using(var version=new NpgsqlCommand("SHOW server_version_num",sourceConnection))
+        {
+            var number=int.Parse((string)(await version.ExecuteScalarAsync())!);
+            Assert.InRange(number,160000,169999);
+        }
+        // CREATE DATABASE fails if the target already exists: never overwrite an existing DB.
+        await using(var create=new NpgsqlCommand("CREATE DATABASE water_bench_recovery_ci",sourceConnection))
+            await create.ExecuteNonQueryAsync();
+        await using(var targetConnection=new NpgsqlConnection(targetBuilder.ConnectionString))
+        {
+            await targetConnection.OpenAsync();
+            await using var identity=new NpgsqlCommand("SELECT current_database() || ':' || current_user",targetConnection);
+            Assert.Equal("water_bench_recovery_ci:water_bench_ci",(string)(await identity.ExecuteScalarAsync())!);
+        }
+        AppDbContext Context(string connection)=>new(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(connection).Options);
+        await using var sourceDb=Context(sourceBuilder.ConnectionString);
+        await using var targetDb=Context(targetBuilder.ConnectionString);
+        await targetDb.Database.MigrateAsync();
+        // Read full synthetic receipt inventory and persisted assessment from the source.
+        async Task<JsonElement> Read(HttpClient client,string path,Guid user)
+        {using var response=await Get(client,path,user);return await Data(response);}
+        var inventory=await Read(source,receiptPath,f.Admin);
+        var evidencePath=resultsPath+"/NO2/evidence";
+        var proof=await Read(source,evidencePath,f.Admin);
+        Assert.Equal("snapshot_verified",proof.GetProperty("provenanceStatus").GetString());
+        Assert.False(proof.GetProperty("mediaContentRechecked").GetBoolean());
+        Assert.False(proof.GetProperty("productionPublished").GetBoolean());
+        var digest=proof.GetProperty("provenanceSha256").GetString();
+        var imageId=proof.GetProperty("provenance").GetProperty("imageReceiptId").GetGuid();
+        var estimateId=proof.GetProperty("assessmentId").GetGuid();
+        var mediaRows=inventory.GetProperty("items").EnumerateArray().Where(x=>x.GetProperty("kind").GetString()=="media").ToArray();
+        Assert.Equal(3,mediaRows.Length);
+        var assets=await sourceDb.MediaAssets.AsNoTracking().Where(x=>x.DeviceId==f.Camera).ToListAsync();
+        Assert.Equal(3,assets.Count);
+        string Digest(byte[] data)=>Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        foreach(var row in mediaRows)
+        {
+            var a=assets.Single(x=>x.Id==row.GetProperty("mediaId").GetGuid());
+            Assert.False(a.IsShared);
+            Assert.Equal(row.GetProperty("sha256").GetString(),Digest(storage.Copy(a.StorageKey)));
+        }
+        var sourceStorage=storage.IndependentCopy();
+        var recoveredStorage=sourceStorage.IndependentCopy();
+        var archiveDir=Path.Combine(Path.GetTempPath(),"water-bench-rec05-"+Guid.NewGuid().ToString("N"));
+        DatabaseBackupService Service(string connection)=>new(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>{
+            ["ConnectionStrings:DefaultConnection"]=connection,["Backup:Directory"]=archiveDir,
+            ["Backup:MinimumFreeBytes"]="16777216",["Backup:PgBin"]=pgBin
+        }).Build(),NullLogger<DatabaseBackupService>.Instance);
+        async Task<string[]> Ledger(AppDbContext db)
+        {
+            // IDs and payload digests, not a serialization of real business rows.
+            var receipts=await db.WaterBenchEvidence.AsNoTracking().OrderBy(x=>x.Id).Select(x=>new{x.Id,x.PayloadSha256}).ToListAsync();
+            var assessments=await db.WaterBenchResultAssessments.AsNoTracking().OrderBy(x=>x.Id).Select(x=>new{x.Id,x.RequestHash,x.EvidenceJson}).ToListAsync();
+            var attempts=await db.WaterBenchAiAttempts.AsNoTracking().OrderBy(x=>x.Id).Select(x=>new{x.Id,x.State}).ToListAsync();
+            var media=await db.MediaAssets.AsNoTracking().OrderBy(x=>x.Id).Select(x=>new{x.Id,x.StorageKey,x.SizeBytes,x.IsShared}).ToListAsync();
+            return new[]{JsonSerializer.Serialize(receipts,Json),JsonSerializer.Serialize(assessments,Json),
+                JsonSerializer.Serialize(attempts,Json),JsonSerializer.Serialize(media,Json),
+                string.Join("|",await db.Database.GetAppliedMigrationsAsync())};
+        }
+        var originalLedger=await Ledger(sourceDb);
+        try
+        {
+            var backup=Service(sourceBuilder.ConnectionString);
+            var restore=Service(targetBuilder.ConnectionString);
+            var archive=await backup.CreateAsync();
+            Assert.NotNull(backup.ResolvePath(archive.Info.FileName));
+            await restore.RestoreAsync(archive.Info.FileName);
+            Assert.False(restore.IsMaintenanceMode);
+            Assert.Equal(originalLedger,await Ledger(targetDb));
+            Assert.Equal(originalLedger,await Ledger(sourceDb));
+            // Fresh host and independent private-storage map: no old HTTP context or shared byte array.
+            using var targetHost=Server(targetBuilder.ConnectionString,f,recoveredStorage,true);
+            using var client=targetHost.CreateClient();
+            Assert.Equal(inventory.GetRawText(),(await Read(client,receiptPath,f.Admin)).GetRawText());
+            var restoredProof=await Read(client,evidencePath,f.Admin);
+            Assert.Equal(proof.GetRawText(),restoredProof.GetRawText());
+            Assert.Equal(estimateId,restoredProof.GetProperty("assessmentId").GetGuid());
+            Assert.Equal(digest,restoredProof.GetProperty("provenanceSha256").GetString());
+            var pending=mediaRows.Single(x=>x.GetProperty("analyte").GetString()=="NO3");
+            var pendingAsset=assets.Single(x=>x.Id==pending.GetProperty("mediaId").GetGuid());
+            var pendingPath=$"/api/media/{pendingAsset.Id}/content";
+            var no2=mediaRows.Single(x=>x.GetProperty("analyte").GetString()=="NO2");
+            var no2Asset=assets.Single(x=>x.Id==no2.GetProperty("mediaId").GetGuid());
+            var no2Path=$"/api/media/{no2Asset.Id}/content";
+            async Task CheckProofFlags()
+            {
+                var persisted=await Read(client,evidencePath,f.Admin);
+                Assert.Equal(digest,persisted.GetProperty("provenanceSha256").GetString());
+                Assert.Equal("snapshot_verified",persisted.GetProperty("provenanceStatus").GetString());
+                Assert.False(persisted.GetProperty("mediaContentRechecked").GetBoolean());
+                Assert.False(persisted.GetProperty("chemicalResultValidated").GetBoolean());
+                Assert.False(persisted.GetProperty("productionPublished").GetBoolean());
+            }
+            // Missing external media despite a successful DB restore. The pending NO3 channel
+            // has no assessment; never use an idempotent replay as a new inference check.
+            await recoveredStorage.DeleteAsync(no2Asset.StorageKey);
+            using(var missing=await Get(client,no2Path,f.Admin))Assert.Equal(HttpStatusCode.NotFound,missing.StatusCode);
+            await CheckProofFlags();
+            recoveredStorage.Replace(no2Asset.StorageKey,sourceStorage.Copy(no2Asset.StorageKey));
+            var pendingBytes=sourceStorage.Copy(pendingAsset.StorageKey);
+            await recoveredStorage.DeleteAsync(pendingAsset.StorageKey);
+            using(var missing=await Get(client,pendingPath,f.Admin))Assert.Equal(HttpStatusCode.NotFound,missing.StatusCode);
+            using(var denied=await FarmPost(client,resultsPath+"/NO3/assessment",freshRequest,f.Admin))
+                Assert.Equal(HttpStatusCode.NotFound,denied.StatusCode);
+            Assert.Equal(originalLedger,await Ledger(targetDb));
+            recoveredStorage.Replace(pendingAsset.StorageKey,pendingBytes);
+            recoveredStorage.DeniedKey=pendingAsset.StorageKey;
+            using(var denied=await Get(client,pendingPath,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+            using(var denied=await FarmPost(client,resultsPath+"/NO3/assessment",freshRequest,f.Admin))
+                Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+            recoveredStorage.DeniedKey=null;
+            var corrupt=pendingBytes.ToArray();corrupt[corrupt.Length/2]^=1;
+            recoveredStorage.Replace(pendingAsset.StorageKey,corrupt);
+            using(var denied=await FarmPost(client,resultsPath+"/NO3/assessment",freshRequest,f.Admin))
+                Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+            // Current generic content endpoint checks ACL but does NOT validate receipt SHA.
+            // Detect the mismatch explicitly; do not claim this API rejects corrupt bytes.
+            using(var raw=await Get(client,pendingPath,f.Admin))
+            {
+                Assert.Equal(HttpStatusCode.OK,raw.StatusCode);
+                Assert.NotEqual(pending.GetProperty("sha256").GetString(),Digest(await raw.Content.ReadAsByteArrayAsync()));
+            }
+            Assert.Equal(originalLedger,await Ledger(targetDb));
+            recoveredStorage.Replace(pendingAsset.StorageKey,pendingBytes);
+            foreach(var item in mediaRows)
+            {
+                var a=assets.Single(x=>x.Id==item.GetProperty("mediaId").GetGuid());
+                var mediaPath=$"/api/media/{a.Id}/content";
+                int reads=recoveredStorage.Reads;
+                using(var denied=await Get(client,mediaPath))Assert.Equal(HttpStatusCode.Unauthorized,denied.StatusCode);
+                using(var denied=await Get(client,mediaPath,f.Outsider))Assert.Equal(HttpStatusCode.Forbidden,denied.StatusCode);
+                Assert.Equal(reads,recoveredStorage.Reads);
+                foreach(var reader in new[]{f.Admin,f.Manager,f.Staff})
+                {
+                    using var ok=await Get(client,mediaPath,reader);
+                    Assert.Equal(HttpStatusCode.OK,ok.StatusCode);
+                    Assert.Equal("image/jpeg",ok.Content.Headers.ContentType?.MediaType);
+                    var bytes=await ok.Content.ReadAsByteArrayAsync();
+                    Assert.Equal(a.SizeBytes,bytes.LongLength);
+                    Assert.Equal(item.GetProperty("sha256").GetString(),Digest(bytes));
+                }
+            }
+            using(var denied=await Get(client,evidencePath,f.Outsider))Assert.Equal(HttpStatusCode.Forbidden,denied.StatusCode);
+            await CheckProofFlags();
+            // Invalid receipt digest and altered assessment evidence must fail closed on target only.
+            var image=await targetDb.WaterBenchEvidence.AsNoTracking().SingleAsync(x=>x.Id==imageId);
+            var damagedDigest=image.PayloadSha256[0]=='0'?"1"+image.PayloadSha256[1..]:"0"+image.PayloadSha256[1..];
+            try
+            {
+                Assert.Equal(1,await targetDb.WaterBenchEvidence.Where(x=>x.Id==imageId).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.PayloadSha256,damagedDigest)));
+                using(var denied=await Get(client,receiptPath,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+                using(var denied=await Get(client,evidencePath,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+            }
+            finally
+            {await targetDb.WaterBenchEvidence.Where(x=>x.Id==imageId).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.PayloadSha256,image.PayloadSha256));}
+            var assessment=await targetDb.WaterBenchResultAssessments.AsNoTracking().SingleAsync(x=>x.Id==estimateId);
+            var altered=assessment.EvidenceJson.Replace(digest!,new string('0',64),StringComparison.Ordinal);
+            Assert.NotEqual(assessment.EvidenceJson,altered);
+            try
+            {
+                Assert.Equal(1,await targetDb.WaterBenchResultAssessments.Where(x=>x.Id==estimateId).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.EvidenceJson,altered)));
+                using(var denied=await Get(client,evidencePath,f.Admin))Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+            }
+            finally
+            {await targetDb.WaterBenchResultAssessments.Where(x=>x.Id==estimateId).ExecuteUpdateAsync(u=>u.SetProperty(x=>x.EvidenceJson,assessment.EvidenceJson));}
+            await CheckProofFlags();
+            Assert.Equal(inventory.GetRawText(),(await Read(client,receiptPath,f.Admin)).GetRawText());
+            Assert.Equal(originalLedger,await Ledger(targetDb));
+            Assert.Equal(originalLedger,await Ledger(sourceDb));
+            Assert.Equal(0,recoveredStorage.Uploads);
+            Assert.Equal(3,recoveredStorage.Count);
+            foreach(var a in assets)Assert.Equal(sourceStorage.Copy(a.StorageKey),storage.Copy(a.StorageKey));
+            Assert.Empty(await targetDb.WaterAnalysisRuns.Where(x=>x.FarmingAreaId==f.Area).ToListAsync());
+            // Only a redacted result file; no archive, images, IDs or credentials retained.
+            var evidence=Environment.GetEnvironmentVariable("WATER_BENCH_REC05_EVIDENCE")??throw new InvalidOperationException("REC05 evidence path required.");
+            await using var output=new FileStream(evidence,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+            await JsonSerializer.SerializeAsync(output,new{schema_version=1,scope="isolated_synthetic_postgresql_private_storage_double",
+                geometry_required=GeometryRequired,media_count=mediaRows.Length,receipt_count=inventory.GetProperty("total").GetInt32(),
+                restored=true,source_unchanged=true,missing_rejected=true,acl_rejected=true,inference_hash_rejected=true,
+                receipt_digest_rejected=true,provenance_digest_rejected=true,correct_bytes_verified=true,raw_content_hash_guard=false,
+                production_published=false,real_drive_verified=false});
+        }
+        finally
+        {if(Directory.Exists(archiveDir))Directory.Delete(archiveDir,true);}
+        // Both isolated databases are discarded with the CI service container.
     }
     [Fact]
     public async Task ScheduledThreeAnalytes_RealBackendAndPostgres_DuplicateLossRecoveryAndScope()
@@ -555,6 +770,9 @@ public sealed class WaterBenchCrossIntegrationTests
                 using var statuses=await Get(recoveredClient,resultsPath+"/retry-status",f.Admin);
                 Assert.Contains((await Data(statuses)).GetProperty("channels").EnumerateArray(),x=>
                     x.GetProperty("analyte").GetString()=="NO3"&&x.GetProperty("status").GetString()=="retest_recommended");
+                // NO3 failed optical QC and has no assessment yet. Use a new request ID.
+                var freshNo3=samples.Single(x=>x.Analyte=="NO3").Assessment with { RequestId=Guid.NewGuid() };
+                await VerifyMediaRecovery(cs,f,storage,recoveredClient,path,resultsPath,freshNo3);
                 var ammonia=new WaterBenchResultController.AmmoniaRequest(Guid.NewGuid(),"equilibrium",f.SalinityMeasurement,true,true,"synthetic-ci-only");
                 using var converted=await FarmPost(recoveredClient,resultsPath+"/NH3/ammonia-reference",ammonia,f.Admin);
                 var reference=await Data(converted);
