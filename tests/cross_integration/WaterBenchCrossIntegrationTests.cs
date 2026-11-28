@@ -9,6 +9,7 @@ using System.Text.Json;
 using CrabSenseBE.Api.Controllers;
 using CrabSenseBE.Api.Middleware;
 using CrabSenseBE.Application.Interfaces;
+using CrabSenseBE.Application.Common;
 using CrabSenseBE.Application.Services;
 using CrabSenseBE.Domain.Entities;
 using CrabSenseBE.Domain.Enums;
@@ -192,7 +193,7 @@ public sealed class WaterBenchCrossIntegrationTests
         public void PopulateFeature(IEnumerable<ApplicationPart> parts,ControllerFeature feature)
         {
             var allowed=new[]{typeof(WaterBenchBatchEdgeController),typeof(WaterBenchMediaController),
-                typeof(WaterBenchNh3EdgeController),typeof(WaterBenchReceiptController),typeof(WaterBenchBatchController),typeof(WaterBenchNh3Controller),typeof(WaterBenchResultController)};
+                typeof(WaterBenchNh3EdgeController),typeof(WaterBenchReceiptController),typeof(WaterBenchBatchController),typeof(WaterBenchNh3Controller),typeof(WaterBenchResultController),typeof(MediaController)};
             foreach(var c in feature.Controllers.Where(c=>!allowed.Contains(c.AsType())).ToArray())feature.Controllers.Remove(c);
         }
     }
@@ -201,7 +202,10 @@ public sealed class WaterBenchCrossIntegrationTests
         private readonly ConcurrentDictionary<string,byte[]> _files=new();
         public string ProviderName=>"GoogleDrive"; // only the interface is substituted; no Google credentials or network
         public int Uploads,Reads,PrivateChecks,Deletes;
-        public bool CorruptNextRead;
+        public bool CorruptNextRead,RejectNextPrivateCheck;
+        public string? DeniedKey;
+        public byte[] Copy(string key)=>_files[key].ToArray();
+        public void Replace(string key,byte[] bytes)=>_files[key]=bytes.ToArray();
         public int Count=>_files.Count;
         public async Task<MediaUploadResult> UploadAsync(Stream data,string fileName,string contentType,string category,CancellationToken ct=default,bool publicRead=false)
         {
@@ -211,7 +215,12 @@ public sealed class WaterBenchCrossIntegrationTests
             return new(key,null,null,null,bytes.LongLength);
         }
         public Task EnsurePrivateAccessAsync(string key,CancellationToken ct=default)
-        {Assert.True(_files.ContainsKey(key));Interlocked.Increment(ref PrivateChecks);return Task.CompletedTask;}
+        {
+            Assert.True(_files.ContainsKey(key));Interlocked.Increment(ref PrivateChecks);
+            if(RejectNextPrivateCheck||DeniedKey==key)
+            {RejectNextPrivateCheck=false;throw AppException.Conflict("Synthetic private ACL rejection.");}
+            return Task.CompletedTask;
+        }
         public Task<Stream> DownloadAsync(string key,CancellationToken ct=default)
         {
             Interlocked.Increment(ref Reads);var bytes=_files[key].ToArray();
@@ -372,10 +381,15 @@ public sealed class WaterBenchCrossIntegrationTests
             }
             Assert.Equal(13,q.Scan().Acknowledged);Assert.Equal(3,q.Scan().Pending);
             var media=Assert.Single(q.Scan().Ready);Assert.Equal("media",media.Kind);
+            // Simulated Drive ACL rejection after upload must roll back and clean up before ACK.
+            storage.RejectNextPrivateCheck=true;
+            var aclFailure=await BackendBenchBatchSync.SendNext(client,BatchEndpoint,Secret,q,default,true,true);
+            Assert.Equal("backend_conflict",aclFailure.State);Assert.Equal(1,storage.Deletes);
+            Assert.Equal(0,storage.Count);Assert.Equal(0,storage.Reads);Assert.Equal(3,q.Scan().Pending);
             // Storage corrupt readback must roll back and clean up, without ACK.
             storage.CorruptNextRead=true;
             var failure=await BackendBenchBatchSync.SendNext(client,BatchEndpoint,Secret,q,default,true,true);
-            Assert.Equal("backend_conflict",failure.State);Assert.Equal(1,storage.Deletes);Assert.Equal(0,storage.Count);
+            Assert.Equal("backend_conflict",failure.State);Assert.Equal(2,storage.Deletes);Assert.Equal(0,storage.Count);
             Assert.Equal(3,q.Scan().Pending);
             // Server commits the valid capture, but the kiosk loses the response.
             drop.DropNextSuccess=true;
@@ -385,10 +399,10 @@ public sealed class WaterBenchCrossIntegrationTests
             q=new BenchSyncQueue(spool,f.Station);
             Assert.Equal(media.EventId,Assert.Single(q.Scan().Ready).EventId);
             Assert.True((await BackendBenchBatchSync.SendNext(client,BatchEndpoint,Secret,q,default,true,true)).Acknowledged);
-            Assert.Equal(2,storage.Uploads); // corrupt attempt + committed image; retry did not re-upload
+            Assert.Equal(3,storage.Uploads); // ACL rejection + corrupt attempt + committed image; no duplicate upload
             for(int n=0;n<2;n++)Assert.True((await BackendBenchBatchSync.SendNext(client,BatchEndpoint,Secret,q,default,true,true)).Acknowledged);
             Assert.Equal(0,q.Scan().Pending);Assert.Equal(16,q.Scan().Acknowledged);
-            Assert.Equal(4,storage.Uploads);Assert.Equal(4,storage.Reads);Assert.Equal(4,storage.PrivateChecks);Assert.Equal(3,storage.Count);
+            Assert.Equal(5,storage.Uploads);Assert.Equal(4,storage.Reads);Assert.Equal(5,storage.PrivateChecks);Assert.Equal(3,storage.Count);
             string path=$"/api/areas/{f.Area}/water-bench/batches/{f.Station}/{Boot}/{Batch}/receipts";
             using(var unauth=await Get(direct,path))Assert.Equal(HttpStatusCode.Unauthorized,unauth.StatusCode);
             using(var denied=await Get(direct,path,f.System))Assert.Equal(HttpStatusCode.Forbidden,denied.StatusCode);
@@ -430,6 +444,52 @@ public sealed class WaterBenchCrossIntegrationTests
                 new WaterBenchResultController.AssessRequest(Guid.NewGuid(),"estimate","synthetic-ci-only",p.Id,p.ReagentLot,
                     Protocol(p.Analyte).ReactionSeconds,15,"RAS_RETURN",true))).ToArray();
             var batchRequest=new WaterBenchResultController.BatchAssessRequest(samples);
+            // Verify authenticated media reads against the committed Kiosk receipt.
+            var no2Receipt=remote.GetProperty("items").EnumerateArray().Single(x=>
+                x.GetProperty("kind").GetString()=="media"&&x.GetProperty("analyte").GetString()=="NO2");
+            var mediaId=no2Receipt.GetProperty("mediaId").GetGuid();
+            var expectedHash=no2Receipt.GetProperty("sha256").GetString();
+            var asset=await db.MediaAssets.AsNoTracking().SingleAsync(x=>x.Id==mediaId);
+            Assert.False(asset.IsShared);
+            var mediaPath=$"/api/media/{mediaId}/content";
+            var beforeDenied=storage.Reads;
+            using(var denied=await Get(direct,mediaPath))Assert.Equal(HttpStatusCode.Unauthorized,denied.StatusCode);
+            using(var denied=await Get(direct,mediaPath,f.Outsider))Assert.Equal(HttpStatusCode.Forbidden,denied.StatusCode);
+            Assert.Equal(beforeDenied,storage.Reads);
+            foreach(var reader in new[]{f.Admin,f.Manager,f.Staff})
+            {
+                using var response=await Get(direct,mediaPath,reader);
+                Assert.Equal(HttpStatusCode.OK,response.StatusCode);
+                Assert.Equal("image/jpeg",response.Content.Headers.ContentType?.MediaType);
+                var downloaded=await response.Content.ReadAsByteArrayAsync();
+                Assert.Equal(asset.SizeBytes,downloaded.LongLength);
+                Assert.Equal(expectedHash,Convert.ToHexString(SHA256.HashData(downloaded)).ToLowerInvariant());
+            }
+            var no2Request=samples.Single(x=>x.Analyte=="NO2").Assessment;
+            // Post-receipt ACL change: no download, inference reservation or assessment.
+            storage.DeniedKey=asset.StorageKey;
+            var beforeAcl=storage.Reads;
+            using(var denied=await Get(direct,mediaPath,f.Admin))
+                Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+            using(var denied=await FarmPost(direct,resultsPath+"/NO2/assessment",no2Request,f.Admin))
+                Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+            Assert.Equal(beforeAcl,storage.Reads);
+            storage.DeniedKey=null;
+            // Same-length byte tampering after receipt must fail before reserving an AI attempt.
+            var original=storage.Copy(asset.StorageKey);
+            var tampered=original.ToArray();tampered[tampered.Length/2]^=1;
+            try
+            {
+                storage.Replace(asset.StorageKey,tampered);
+                using var denied=await FarmPost(direct,resultsPath+"/NO2/assessment",no2Request,f.Admin);
+                Assert.Equal(HttpStatusCode.Conflict,denied.StatusCode);
+                Assert.Empty(await db.WaterBenchAiAttempts.AsNoTracking().ToListAsync());
+                Assert.Empty(await db.WaterBenchResultAssessments.AsNoTracking().ToListAsync());
+                Assert.Equal(16,await db.WaterBenchEvidence.CountAsync(x=>x.StationId==f.Station));
+            }
+            finally{storage.Replace(asset.StorageKey,original);}
+            Assert.Equal(3,storage.Count);
+            Assert.Empty(await db.WaterBenchAiAttempts.AsNoTracking().ToListAsync());
             using(var ready=await Get(direct,resultsPath+"/ai-readiness",f.Admin))
                 Assert.All((await Data(ready)).GetProperty("channels").EnumerateArray(),x=>
                     Assert.Equal("operator_confirmation_required",x.GetProperty("status").GetString()));
