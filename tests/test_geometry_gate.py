@@ -64,3 +64,26 @@ def test_signed_inspection_and_batch_gate(monkeypatch):
         assert out.json()["results"][0]["error"]=="camera_shift"
         out=client.post("/v1/calibrations/validate",json={"sample":bad,"expected":1.5,"max_error":.1},headers=headers)
         assert out.status_code==422
+
+def test_geometry_focus_loss_and_missing_anchor_are_rejected():
+    req,c=setup()
+    good=anchor(sample(c,req))
+    # Reduce local contrast without changing either optical ROI or anchor position.
+    # Correlation remains high but Laplacian variance falls below signed focus ratio.
+    bad=dict(good)
+    with Image.open(io.BytesIO(base64.b64decode(good["image_b64"]))) as im:
+        im=im.convert("RGB")
+        faded=(128+(PATTERN.astype(np.float32)-128)*.5).astype(np.uint8)
+        im.paste(Image.fromarray(faded),(25,50))
+        buf=io.BytesIO();im.save(buf,format="PNG")
+    bad["image_b64"]=base64.b64encode(buf.getvalue()).decode()
+    with pytest.raises(AnalysisError) as exc:
+        analyze(AnalyzeRequest.model_validate(bad),KEY)
+    assert exc.value.code=="focus"
+    with pytest.raises(AnalysisError) as exc:
+        analyze(AnalyzeRequest.model_validate(anchor(sample(c,req),missing=True)),KEY)
+    assert exc.value.code=="anchor_mismatch"
+    evidence=analyze(AnalyzeRequest.model_validate(good),KEY)["evidence"]["geometry"]
+    assert evidence["shift_px"]==[0,0]
+    assert evidence["vial_identity_verified"] is False
+    assert evidence["liquid_level_verified"] is False
