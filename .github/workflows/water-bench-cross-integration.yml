@@ -21,7 +21,7 @@ jobs:
             geometry: '0'
           - mode: geometry-required
             geometry: '1'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
       postgres:
@@ -45,20 +45,20 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CrabSense/CrabSenseKiosk
-          ref: 34477930b023a2c8735ef95171507d2f9c1962ad
+          ref: db9aeb8befac2d615c9b6cabeb6b4a80b3f395f3
           path: cross-kiosk
           persist-credentials: false
       - name: Checkout reviewed public BE
         uses: actions/checkout@v4
         with:
           repository: CrabSense/CrabSenseBE
-          ref: 66487500b1a8b26b4c0e5105430ff17923567d9a
+          ref: 6e1fd8dfb5fd3cec243a9d9c8f4a59063b38d471
           path: cross-kiosk/tests/_backend
           persist-credentials: false
       - name: Verify public dependency pins and install private test fixture
         run: |
-          test "$(git -C cross-kiosk rev-parse HEAD)" = 34477930b023a2c8735ef95171507d2f9c1962ad
-          test "$(git -C cross-kiosk/tests/_backend rev-parse HEAD)" = 66487500b1a8b26b4c0e5105430ff17923567d9a
+          test "$(git -C cross-kiosk rev-parse HEAD)" = db9aeb8befac2d615c9b6cabeb6b4a80b3f395f3
+          test "$(git -C cross-kiosk/tests/_backend rev-parse HEAD)" = 6e1fd8dfb5fd3cec243a9d9c8f4a59063b38d471
           cp tests/cross_integration/WaterBenchCrossIntegrationTests.cs cross-kiosk/tests/WaterBench.CrossIntegration/WaterBenchCrossIntegrationTests.cs
       - uses: actions/setup-dotnet@v4
         with:
@@ -80,20 +80,53 @@ jobs:
           done
           cat "$RUNNER_TEMP/water-ai.log"
           exit 1
+      - name: Install PostgreSQL backup client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          pg_bin=/usr/lib/postgresql/16/bin
+          test -x "$pg_bin/pg_dump"
+          test -x "$pg_bin/pg_restore"
+          "$pg_bin/pg_dump" --version | tee /tmp/rec05-pg-dump-version
+          "$pg_bin/pg_restore" --version | tee /tmp/rec05-pg-restore-version
+          grep -Eq '^pg_dump \(PostgreSQL\) 16\.' /tmp/rec05-pg-dump-version
+          grep -Eq '^pg_restore \(PostgreSQL\) 16\.' /tmp/rec05-pg-restore-version
       - name: Run required integration tests
         working-directory: cross-kiosk
         env:
           WATER_BENCH_CI_GEOMETRY: ${{ matrix.geometry }}
+          WATER_BENCH_REC05_EVIDENCE: ${{ runner.temp }}/rec05-metrics.json
+          WATER_BENCH_REC05_PG_BIN: /usr/lib/postgresql/16/bin
           WATER_BENCH_CI_DB: Host=127.0.0.1;Port=55439;Database=water_bench_ci;Username=water_bench_ci;Password=water-bench-ci-only
         run: |
           dotnet test tests/WaterBench.CrossIntegration/WaterBench.CrossIntegration.csproj -c Release --logger "trx;LogFileName=water-bench-ai.trx" --results-directory TestResults/WaterBench
           python3 - <<'PY'
           import xml.etree.ElementTree as E
+          import json, os
           from pathlib import Path
           c = E.parse(Path('TestResults/WaterBench/water-bench-ai.trx')).find('.//{*}Counters').attrib
           assert int(c['total']) >= 1 and int(c['executed']) == int(c['total']) and int(c['passed']) == int(c['total']) and int(c['failed']) == 0 and int(c['notExecuted']) == 0, c
           print('Water Bench private integration counters:', c)
+          m = json.loads(Path(os.environ['WATER_BENCH_REC05_EVIDENCE']).read_text())
+          assert m['schema_version'] == 1 and m['scope'] == 'isolated_synthetic_postgresql_private_storage_double'
+          assert m['geometry_required'] is (os.environ['WATER_BENCH_CI_GEOMETRY'] == '1')
+          assert m['media_count'] == 3 and m['receipt_count'] == 16
+          for key in ('restored','source_unchanged','missing_rejected','acl_rejected','inference_hash_rejected','receipt_digest_rejected','provenance_digest_rejected','correct_bytes_verified'):
+              assert m[key] is True, key
+          for key in ('raw_content_hash_guard','production_published','real_drive_verified'):
+              assert m[key] is False, key
+          print('REC05_ISOLATED_RECOVERY_PASSED=1', json.dumps(m, sort_keys=True))
           PY
+      - name: Upload isolated REC05 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rec05-${{ matrix.mode }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            cross-kiosk/TestResults/WaterBench/water-bench-ai.trx
+            ${{ runner.temp }}/rec05-metrics.json
+          retention-days: 14
+          if-no-files-found: warn
       - name: Summarize integration
         if: always()
         run: |
@@ -105,4 +138,11 @@ jobs:
           result=E.parse(p).find('.//{*}Counters').attrib if p.exists() else 'TRX missing; inspect test step'
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
               f.write('Private Water Bench integration: '+str(result)+'\n')
+              metrics=Path(os.environ['RUNNER_TEMP'])/'rec05-metrics.json'
+              if metrics.exists():
+                  import json
+                  m=json.loads(metrics.read_text())
+                  f.write('REC05 isolated metrics: '+json.dumps(m,sort_keys=True)+'\n')
+              else:
+                  f.write('REC05 metrics missing; inspect mandatory test step.\n')
           PY
