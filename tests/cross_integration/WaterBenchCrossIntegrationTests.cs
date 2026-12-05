@@ -97,7 +97,7 @@ public sealed class WaterBenchCrossIntegrationTests
         PasswordHash="not-a-login-password",Role=role};
     private static async Task<Fixture> Seed(string cs,DateTimeOffset origin)
     {
-        await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs).Options);
+        await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs, npgsql => { npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.FullName); npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "be"); npgsql.CommandTimeout(120); }).Options);
         await db.Database.MigrateAsync();
         // The service is fresh for this job; refuse leftover test or application evidence.
         Assert.Empty(await db.WaterBenchEvidence.ToListAsync());
@@ -108,6 +108,7 @@ public sealed class WaterBenchCrossIntegrationTests
         var manager=User(UserRole.FarmManager,"ci_manager");var staff=User(UserRole.FarmStaff,"ci_staff");
         var system=User(UserRole.SystemAdministrator,"ci_system");
         db.AddRange(area,other,admin,outsider,manager,staff,system);await db.SaveChangesAsync();
+        manager.OwningFarmAdministratorId=admin.Id;staff.OwningFarmAdministratorId=admin.Id;
         db.FarmManagerAssignments.Add(new(){ManagerUserId=manager.Id,FarmingAreaId=area.Id,AssignedByUserId=admin.Id});
         db.FarmStaffAssignments.Add(new(){StaffUserId=staff.Id,ManagerUserId=manager.Id,FarmingAreaId=area.Id,AssignedByUserId=admin.Id});
         var kiosk=new FarmKiosk{Code="KIOSK-991",FarmingAreaId=area.Id,Status="Online"};
@@ -252,7 +253,7 @@ public sealed class WaterBenchCrossIntegrationTests
     private static TestServer Server(string cs,Fixture f,PrivateStorage storage,bool unavailable=false)=>new(new WebHostBuilder()
         .ConfigureServices(s=>{
             s.AddLogging();s.AddHttpContextAccessor();
-            s.AddDbContext<AppDbContext>(o=>o.UseNpgsql(cs));
+            s.AddDbContext<AppDbContext>(o=>o.UseNpgsql(cs, npgsql => { npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.FullName); npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "be"); npgsql.CommandTimeout(120); }));
             s.AddScoped<IUnitOfWork,UnitOfWork>();s.AddScoped<IKioskProvisioningService,KioskProvisioningService>();
             s.AddScoped<ICurrentUserService,CrabSenseBE.Api.Services.CurrentUserService>();
             s.AddSingleton<IMediaStorageService>(storage);
@@ -384,7 +385,7 @@ public sealed class WaterBenchCrossIntegrationTests
             await using var identity=new NpgsqlCommand("SELECT current_database() || ':' || current_user",targetConnection);
             Assert.Equal("water_bench_recovery_ci:water_bench_ci",(string)(await identity.ExecuteScalarAsync())!);
         }
-        AppDbContext Context(string connection)=>new(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(connection).Options);
+        AppDbContext Context(string connection)=>new(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(connection, npgsql => { npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.FullName); npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "be"); npgsql.CommandTimeout(120); }).Options);
         await using var sourceDb=Context(sourceBuilder.ConnectionString);
         await using var targetDb=Context(targetBuilder.ConnectionString);
         await targetDb.Database.MigrateAsync();
@@ -679,7 +680,7 @@ public sealed class WaterBenchCrossIntegrationTests
                 }
             }
             Assert.Equal(firstReceipt,localItems[start.EventId].GetProperty("receiptId").GetGuid());
-            await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs).Options);
+            await using var db=new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(cs, npgsql => { npgsql.MigrationsAssembly(typeof(AppDbContext).Assembly.FullName); npgsql.MigrationsHistoryTable("__EFMigrationsHistory", "be"); npgsql.CommandTimeout(120); }).Options);
             Assert.Equal(16,await db.WaterBenchEvidence.CountAsync(x=>x.StationId==f.Station));
             Assert.Equal(3,await db.MediaAssets.CountAsync(x=>x.DeviceId==f.Camera&&!x.IsShared));
             Assert.Empty(await db.WaterBenchResultAssessments.ToListAsync());Assert.Empty(await db.WaterAnalysisRuns.Where(x=>x.FarmingAreaId==f.Area).ToListAsync());
