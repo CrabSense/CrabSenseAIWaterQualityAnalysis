@@ -1,13 +1,15 @@
 """Offline research training: grouped split, separate chemistry, no automatic promotion."""
 import argparse
 import base64
+import hashlib
 import json
 from pathlib import Path
 import numpy as np
 from .quality import color_features
-from .vision import extract
+from .vision import extract, AnalysisError
 from .schemas import Protocol, Photo
 from .calibration import KITS, UNITS
+from .dataset import DEFECTS
 
 FEATURE_VERSION="rgb-hsv-lab-od-v1"
 def features(reading):
@@ -55,12 +57,16 @@ def train_manifest(manifest,root):
         raise ValueError("Unknown data provenance")
     a=manifest["analyte"]
     if a not in KITS or manifest["unit"] not in UNITS[a]:raise ValueError("Invalid analyte or unit")
+    if a=="NH3" and manifest.get("measurand_verified") is not True:
+        raise ValueError("NH3 training requires a verified measurand")
     if manifest["source_kind"]=="crabsense_measured" and manifest["kit"].casefold()!=KITS[a].casefold():
         raise ValueError("Wrong kit for CrabSense")
     p=Protocol.model_validate(manifest["protocol"])
-    if not 9<=len(manifest["samples"])<=5000:raise ValueError("Expected 9–5000 manifest entries")
-    groups={}; hashes=set(); ids=set(); splits={k:[] for k in ("train","validation","test")}
+    concentrations=[row for row in manifest["samples"] if row.get("label_kind","concentration")=="concentration"]
+    if not 9<=len(concentrations)<=5000:raise ValueError("Expected 9–5000 concentration entries")
+    groups={}; hashes=set(); ids=set(); splits={k:[] for k in ("train","validation","test")}; negatives=[]
     for row in manifest["samples"]:
+        kind=row.get("label_kind","concentration")
         split=row["split"]; group=row["preparation_id"]
         if not group or split not in splits or (group in groups and groups[group]!=split):
             raise ValueError("Preparation leakage or invalid split")
@@ -68,8 +74,22 @@ def train_manifest(manifest,root):
         path=(root/row["path"]).resolve()
         if not path.is_relative_to(root.resolve()) or not path.is_file() or path.stat().st_size>5*1024*1024:
             raise ValueError("Invalid image path/size")
-        photo=Photo(image_b64=base64.b64encode(path.read_bytes()).decode(),media_id=row["media_id"],
+        raw=path.read_bytes()
+        photo=Photo(image_b64=base64.b64encode(raw).decode(),media_id=row["media_id"],
                     reaction_seconds=row["reaction_seconds"],salinity_ppt=row["salinity_ppt"])
+        if kind=="optical_negative":
+            if row.get("defect") not in DEFECTS or "concentration" in row:
+                raise ValueError("Optical negative needs a defect and must not carry a concentration")
+            try:
+                digest=extract(photo,p)["sha256"];outcome="still_accepted"
+            except AnalysisError as error:
+                digest=hashlib.sha256(raw).hexdigest();outcome=error.code
+            if row.get("sha256") not in (None,digest) or digest in hashes or photo.media_id in ids:
+                raise ValueError("Duplicate image/media or checksum mismatch")
+            hashes.add(digest);ids.add(photo.media_id)
+            negatives.append({"defect":row["defect"],"split":split,"outcome":outcome})
+            continue
+        if kind!="concentration":raise ValueError("Unknown label kind")
         reading=extract(photo,p)
         if row.get("sha256") not in (None,reading["sha256"]):raise ValueError("Manifest image checksum mismatch")
         if reading["sha256"] in hashes or photo.media_id in ids:raise ValueError("Duplicate image/media")
@@ -115,7 +135,11 @@ def train_manifest(manifest,root):
             "models":{"ridge":chosen,"pls":pls_model,"monotonic":{"channel":c,"features":fx.tolist(),"concentrations":cy.tolist()}},
             "validation":reports,
             "test":{"monotonic":bounded(yt,bt),"ridge":bounded(yt,rt),"pls":bounded(yt,range_check(predict(pls_model,xt)))},
-            "counts":{k:len(v) for k,v in splits.items()},"production_approved":False,
+            "counts":{k:len(v) for k,v in splits.items()},
+            "optical_negatives":{"n":len(negatives),"still_accepted":sum(x["outcome"]=="still_accepted" for x in negatives),
+                "rejected":sum(x["outcome"]!="still_accepted" for x in negatives),
+                "by_defect":{d:sum(x["defect"]==d for x in negatives) for d in sorted({x["defect"] for x in negatives})}},
+            "measurand_verified":manifest.get("measurand_verified") is True,"production_approved":False,
             "note":"Offline candidate only; no automatic production promotion or chemical accuracy claim."}
 
 def main():

@@ -55,7 +55,18 @@ def test_offline_training_and_leakage(tmp_path):
                 "concentration":c,"reaction_seconds":300,"salinity_ppt":15})
     out=train_manifest(m,tmp_path)
     assert out["production_approved"] is False
+    assert out["optical_negatives"]["n"]==0
     assert out["test"]["monotonic"]["metrics"]["mae"]<1e-8
+    glare=photo(40,"glare1");(tmp_path/"glare1.png").write_bytes(base64.b64decode(glare["image_b64"]))
+    held={**m,"samples":[*m["samples"],{"path":"glare1.png","media_id":"glare1","preparation_id":"glare1","split":"train",
+        "label_kind":"optical_negative","defect":"glare","reaction_seconds":300,"salinity_ppt":15}]}
+    screened=train_manifest(held,tmp_path)
+    assert screened["counts"]=={"train":3,"validation":3,"test":3}
+    assert screened["optical_negatives"]["by_defect"]=={"glare":1}
+    held["samples"][-1]["concentration"]=0
+    with pytest.raises(ValueError,match="Optical negative"):train_manifest(held,tmp_path)
+    ammonia={**m,"analyte":"NH3","kit":"Thủy Phước","unit":"mg/L NH3"}
+    with pytest.raises(ValueError,match="measurand"):train_manifest(ammonia,tmp_path)
     m["samples"][-1]["preparation_id"]=m["samples"][0]["preparation_id"]
     with pytest.raises(ValueError,match="leakage"):train_manifest(m,tmp_path)
 

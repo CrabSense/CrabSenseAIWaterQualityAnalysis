@@ -7,6 +7,8 @@ from datetime import datetime
 from .schemas import Protocol
 from .calibration import KITS,UNITS
 
+DEFECTS={"empty_vial","misaligned","bubbles","dirty_glass","glare","defocus"}
+
 def build(source,root):
     meta=source["domain"];Protocol.model_validate(meta["protocol"])
     a=meta["analyte"]
@@ -16,7 +18,13 @@ def build(source,root):
     if any(not meta.get(k) for k in required):raise ValueError("Missing domain metadata")
     rows=[];groups={};hashes=set();ids=set()
     for row in source["samples"]:
-        if row.get("label_source") not in ("certified_standard","reference_lab") or not row.get("reviewed_by") or not row.get("reference_id"):
+        kind=row.get("label_kind","concentration")
+        if kind=="optical_negative":
+            if row.get("label_source")!="optical_review" or row.get("defect") not in DEFECTS or "concentration" in row:
+                raise ValueError("Optical negative needs a reviewed defect and must not carry a concentration")
+        elif kind!="concentration" or row.get("label_source") not in ("certified_standard","reference_lab"):
+            raise ValueError("Independent verified concentration and reviewer required")
+        if not row.get("reviewed_by") or not row.get("reference_id"):
             raise ValueError("Independent verified concentration and reviewer required")
         t=datetime.fromisoformat(row["reviewed_at"])
         if t.tzinfo is None:raise ValueError("Timezone-aware review required")
