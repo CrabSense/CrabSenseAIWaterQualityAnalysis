@@ -126,7 +126,11 @@ class AmmoniaRequest(Strict):
     salinity_at: datetime
     max_age_seconds: int = Field(default=300,ge=1,le=900)
 
+ThuyPhuocReferenceRevision = Literal["thuy-phuoc-photo-card-v1", "owner-nh4-photo-20261207-v2"]
+
 class ThuyPhuocLookupRequest(Strict):
+    # Legacy callers receive an unavailable v1 response, never a silent v2 lookup.
+    reference_revision: ThuyPhuocReferenceRevision = "thuy-phuoc-photo-card-v1"
     sample_id: str = Field(min_length=1,max_length=128)
     media_id: str = Field(min_length=1,max_length=128)
     value: float = Field(ge=0,le=10000)

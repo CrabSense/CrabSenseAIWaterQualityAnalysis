@@ -15,8 +15,8 @@ from .catalog import catalog
 from .schemas import InspectRequest, ControlRequest, ReplicateRequest, AmmoniaRequest
 from .quality import inspect, check, replicates
 from .ammonia import convert
-from .thuy_phuoc import reference, lookup
-from .schemas import ThuyPhuocLookupRequest
+from .thuy_phuoc import reference, lookup, CURRENT_REVISION
+from .schemas import ThuyPhuocLookupRequest, ThuyPhuocReferenceRevision
 from .metrics import metrics
 from .geometry import inspect_anchor
 from time import monotonic
@@ -167,9 +167,9 @@ async def signed_inspection(request:Request):
                 "vial_identity_verified":False,"liquid_level_verified":False}
 
 @app.get("/v1/ammonia/thuy-phuoc/reference")
-def thuy_phuoc_reference(request: Request):
+def thuy_phuoc_reference(request: Request, revision: ThuyPhuocReferenceRevision = CURRENT_REVISION):
     authorize(request)
-    return reference()
+    return reference(revision)
 
 @app.post("/v1/ammonia/thuy-phuoc/lookup")
 async def thuy_phuoc_lookup(request: Request):
