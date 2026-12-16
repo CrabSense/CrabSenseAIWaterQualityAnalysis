@@ -88,7 +88,10 @@ async def calibrate(request:Request):
     key=authorize(request)
     async with admission():
         data=await body(request,CalibrationRequest)
-        if os.environ.get("WATER_AI_REQUIRE_GEOMETRY","0")=="1" and data.protocol.geometry_policy is None:
+        geometry = os.environ.get("WATER_AI_REQUIRE_GEOMETRY", "0").strip()
+        if geometry not in {"0", "1"}:
+            raise HTTPException(503, "Invalid geometry policy configuration")
+        if geometry == "1" and data.protocol.geometry_policy is None:
             raise HTTPException(422,"Geometry policy required for new calibrations")
         return await run_in_threadpool(fit,data,key)
 @app.post("/v1/analyze")

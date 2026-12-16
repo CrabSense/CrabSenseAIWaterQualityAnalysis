@@ -46,6 +46,9 @@ def test_legacy_and_policy(monkeypatch):
     monkeypatch.setenv("WATER_AI_REQUIRE_GEOMETRY","1")
     with TestClient(app) as client:
         assert client.post("/v1/calibrations/fit",json=legacy,headers={"x-ai-key":API}).status_code==422
+        monkeypatch.setenv("WATER_AI_REQUIRE_GEOMETRY","invalid")
+        assert client.post("/v1/calibrations/fit",json=legacy,headers={"x-ai-key":API}).status_code==503
+        monkeypatch.setenv("WATER_AI_REQUIRE_GEOMETRY","1")
         req,_=setup()
         assert client.post("/v1/calibrations/fit",json=req,headers={"x-ai-key":API}).status_code==200
 
